@@ -48,7 +48,9 @@ call. A device without a microphone mode provides output only.
   microphone, that becomes the default input too.
 - Click the arrow on a connected audio device to choose a supported mode. The
   menu describes the trade-off, such as **High fidelity · AAC** or
-  **Headset + microphone · mSBC**. The selected mode is remembered per device.
+  **Headset + microphone · mSBC**. If the device offers more than eight modes,
+  type a codec or mode name to filter the list. The selected mode is remembered
+  per device.
 - Open the gear on a device row, or right-click it, for device details. Under
   **Audio on connect**, choose **Manual** (the default), **Output**, or
   **Output + Microphone** for future connections.

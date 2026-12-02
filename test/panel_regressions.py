@@ -790,6 +790,16 @@ def run_quickshell(work, qml_text, expected, env_extra=None):
 with tempfile.TemporaryDirectory(prefix="bluetooth-panel-regressions-") as temporary:
     base = Path(temporary)
 
+    dropdown = base / "profile-dropdown"
+    dropdown.mkdir()
+    shell = Path(os.environ.get("AUDIO_TEST_OMARCHY_SHELL", "/usr/share/omarchy/shell"))
+    for name in ("Commons", "Ui"):
+        (dropdown / name).symlink_to(shell / name, target_is_directory=True)
+    for name in ("AudioDropdown.qml", "BluetoothDeviceRow.qml", "BluetoothDeviceIcon.qml", "Model.js"):
+        shutil.copy2(ROOT / name, dropdown / name)
+    run_quickshell(dropdown, (ROOT / "test/fixtures/ProfileDropdownHarness.qml").read_text(),
+                   "PASS: Bluetooth profile dropdown", env_extra={"QT_QUICK_BACKEND": "software"})
+
     # Case 1 & 15
     work1 = base / "identity"
     work1.mkdir()

@@ -1259,7 +1259,9 @@ Panel {
   }
 
   function restorePanelFocus() {
-    if (opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    if (opened) Qt.callLater(function() {
+      if (opened && !audioProfileMenuOpen) keyCatcher.forceActiveFocus()
+    })
   }
 
   function openDeviceDetails(device) {
