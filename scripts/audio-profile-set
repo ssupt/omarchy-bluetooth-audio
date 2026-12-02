@@ -552,6 +552,9 @@ rollback_profile() {
 cleanup_transition() {
   local status=$?
   trap - EXIT
+  # The backend may have died and closed stderr. Finish restoring streams even
+  # if writing a rollback diagnostic hits a broken pipe.
+  trap '' PIPE
   if [[ $profile_changed == true && $transition_complete == false
       && $rollback_attempted == false ]]; then
     rollback_attempted=true

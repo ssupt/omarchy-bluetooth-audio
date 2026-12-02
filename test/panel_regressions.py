@@ -2,27 +2,14 @@
 """Targeted QML regression fixtures for panel, service, and policy edge cases."""
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 import time
 
+from panel_source import panel_block, panel_method
+
 ROOT = Path(__file__).resolve().parents[1]
-PANEL = (ROOT / "Panel.qml").read_text()
-
-
-def panel_method(name):
-    match = re.search(r"^  function " + re.escape(name) + r"\(.*?^  \}",
-                      PANEL, re.M | re.S)
-    assert match, f"Missing Panel.qml method: {name}"
-    return match.group(0)
-
-
-def panel_block(pattern, label):
-    match = re.search(pattern, PANEL, re.M | re.S)
-    assert match, f"Missing Panel.qml block: {label}"
-    return match.group(0)
 
 
 # 1. Multi-adapter identity & confirmation expiration + Retry Pair Again

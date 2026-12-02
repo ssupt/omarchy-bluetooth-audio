@@ -1124,7 +1124,8 @@ Panel {
   }
 
   function devicePropertyCommand(propertyName, dbusPath, value) {
-    return [pluginScript("bluetooth-device-property"), propertyName, dbusPath,
+    return [pluginScript("bluetooth-fallback-operation"), pluginScript("bluetooth-device-property"),
+      propertyName, dbusPath,
       typeof value === "boolean" ? (value ? "true" : "false") : String(value)]
   }
 
@@ -1381,8 +1382,6 @@ Panel {
       errorMessage: String(errorMessage)
     }
     devicePropertyError = ""
-    devicePropertyProc.command = devicePropertyCommand(
-      propertyName, details.dbusPath, value)
     if (bluetoothService && bluetoothService.ready) {
       bluetoothService.request("device.property", {
         property: String(propertyName), path: String(details.dbusPath),
@@ -1393,6 +1392,7 @@ Panel {
       })
       return
     }
+    devicePropertyProc.command = devicePropertyCommand(propertyName, details.dbusPath, value)
     devicePropertyProc.operationId = operationId
     devicePropertyProc.prepare()
     devicePropertyProc.running = true
@@ -2128,6 +2128,7 @@ Panel {
   Component.onDestruction: {
     destroying = true
     deviceActionProc.stdinEnabled = false
+    devicePropertyProc.stdinEnabled = false
     policyProfileSwitchProc.stdinEnabled = false
     if (bluetoothService) bluetoothService.unregisterPanel(root)
     var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : []
@@ -2328,6 +2329,7 @@ Panel {
 
   Process {
     id: devicePropertyProc
+    stdinEnabled: true
     property int operationId: 0
     property bool collecting: false
     property bool stderrComplete: false
