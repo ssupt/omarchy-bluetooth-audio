@@ -336,6 +336,7 @@ for name, qml in (("profile", profile_qml), ("forget", forget_qml), ("state", st
             service.write_text(source.replace(binding, "property var devices: []"))
         (work / "bin").mkdir()
         (work / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", work / "scripts")
         shutil.copy2(ROOT / "bin/omarchy-bluetooth-service",
                      work / "bin/omarchy-bluetooth-service")
         helper = work / "scripts/bluetooth-audio-profile-set"

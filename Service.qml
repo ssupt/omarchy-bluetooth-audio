@@ -113,7 +113,7 @@ Item {
   }
 
   function setManualAudioProfile(address, profile) {
-    if (manualProfileBusy || sharedPolicy.profileSwitchBusy || !address || !profile)
+    if (destroying || manualProfileBusy || sharedPolicy.profileSwitchBusy || !address || !profile)
       return false
     var localEpoch = !ready && controller && controller.policyEngine
       && typeof controller.policyEngine.connectionEpoch === "function"
@@ -131,8 +131,8 @@ Item {
           root.finishManualAudioProfile(operation.id, result, failure)
         })
     } else {
-      manualProfileSetProc.command = [pluginScript("bluetooth-audio-profile-set"),
-        operation.address, operation.profile]
+      manualProfileSetProc.command = [pluginScript("bluetooth-fallback-operation"),
+        pluginScript("bluetooth-audio-profile-set"), operation.address, operation.profile]
       manualProfileSetProc.prepare(operation.id)
       manualProfileSetProc.running = true
     }
@@ -294,8 +294,8 @@ Item {
         action: operation.action, address: operation.address, path: operation.path
       }, callback)
     }
-    fallbackDeviceAction.command = [pluginScript("bluetooth-device-action"),
-      operation.action, operation.address, operation.path]
+    fallbackDeviceAction.command = [pluginScript("bluetooth-fallback-operation"),
+      pluginScript("bluetooth-device-action"), operation.action, operation.address, operation.path]
     fallbackDeviceAction.prepare(callback)
     fallbackDeviceAction.running = true
     return ""
@@ -412,7 +412,7 @@ Item {
     var next = Object.assign({}, deviceActions)
     next[key] = Object.assign({}, operation, { cancelled: true })
     deviceActions = next
-    if (fallbackDeviceAction.running) fallbackDeviceAction.signal(15)
+    if (fallbackDeviceAction.running) fallbackDeviceAction.stdinEnabled = false
     else request("device.cancel", { address: operation.address, requestId: operation.requestId })
     return true
   }
@@ -687,14 +687,10 @@ Item {
     destroying = true
     launchTimer.stop()
     reconnectTimer.stop()
-    if (fallbackDeviceAction.running) {
-      fallbackDeviceAction.signal(15)
-      fallbackDeviceAction.running = false
-    }
-    if (manualProfileSetProc.running) {
-      manualProfileSetProc.signal(15)
-      manualProfileSetProc.running = false
-    }
+    // The fallback supervisors use stdin EOF to cancel and reap their helpers,
+    // even after Quickshell destroys the Process objects.
+    fallbackDeviceAction.stdinEnabled = false
+    manualProfileSetProc.stdinEnabled = false
     backend.running = false
     failPending("Bluetooth service stopped")
   }
@@ -730,6 +726,7 @@ Item {
     property string resultMessage: ""
 
     function prepare(finished) {
+      stdinEnabled = true
       callback = finished
       collecting = true
       stderrComplete = false
@@ -776,6 +773,7 @@ Item {
     property string resultMessage: ""
 
     function prepare(id) {
+      stdinEnabled = true
       operationId = id
       collecting = true
       stderrComplete = false

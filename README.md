@@ -75,9 +75,9 @@ current bar position. Disabling or removing it restores the built-in widget.
 omarchy plugin remove ssupt.bluetooth-audio
 ```
 
-Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, and `flock`, which
-are part of a standard Omarchy installation. A prebuilt x86_64 Linux command
-service ships with the plugin.
+Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, `flock`, and
+`setsid`, which are part of a standard Omarchy installation. A prebuilt x86_64
+Linux command service ships with the plugin.
 
 ## Service architecture
 

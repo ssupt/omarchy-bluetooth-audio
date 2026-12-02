@@ -1,0 +1,84 @@
+#!/bin/bash
+
+# Quickshell can kill its direct child during teardown. Run the supervisor in
+# its own session and use the Process stdin pipe to detect loss of its owner.
+if [[ $1 != --supervise ]]; then
+  exec setsid --fork --wait -- "$0" --supervise "$@"
+fi
+shift
+
+# With a pipe, an immediate read-ready result is EOF (or an owner asking to
+# cancel). Avoid starting any work when teardown won the startup race.
+if IFS= read -r -t 0; then exit 130; fi
+exec 3<&0
+
+errors=$(mktemp) || exit 1
+supervisor_pid=$BASHPID
+watcher_pid=
+child_pid=
+cancelled=false
+
+cancel() {
+  cancelled=true
+  if [[ -n $child_pid ]]; then kill -TERM "$child_pid" 2>/dev/null || true; fi
+}
+
+cleanup() {
+  if [[ -n $watcher_pid ]]; then
+    kill -TERM "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+  fi
+  rm -f -- "$errors"
+}
+
+run_child() {
+  if "$cancelled"; then return 130; fi
+  "$@" </dev/null >/dev/null 2>"$errors" 3<&- &
+  child_pid=$!
+  local status=0
+  if "$cancelled"; then cancel; fi
+  wait "$child_pid" || status=$?
+  # A trapped signal interrupts Bash's wait before the helper exits. Reap it
+  # after its cleanup, and carry the helper's actual status back to QML.
+  if "$cancelled"; then
+    status=0
+    wait "$child_pid" || status=$?
+  fi
+  child_pid=
+  return "$status"
+}
+
+trap cancel TERM
+trap cleanup EXIT
+(
+  IFS= read -r <&3 || true
+  kill -TERM "$supervisor_pid" 2>/dev/null
+) &
+watcher_pid=$!
+exec 3<&-
+
+# Use the same lock as the Rust worker so a recovered backend waits for
+# fallback cleanup. Bash allocates this descriptor above the helpers' 7–9.
+lock_dir=/tmp
+for candidate in "${XDG_RUNTIME_DIR:-}" "${XDG_STATE_HOME:-}" "${HOME:+${HOME}/.cache}"; do
+  if [[ -d $candidate && -w $candidate && -x $candidate ]]; then
+    lock_dir=$candidate
+    break
+  fi
+done
+umask_before_lock=$(umask)
+umask 077
+exec {lock_fd}>>"$lock_dir/omarchy-bluetooth-service-${EUID}.lock" || exit 1
+umask "$umask_before_lock"
+if ! run_child flock -w 30 "$lock_fd"; then
+  if "$cancelled"; then exit 130; fi
+  echo "Another Bluetooth service operation is still finishing" >&2
+  exit 1
+fi
+
+status=0
+run_child "$@" || status=$?
+# Keep helper diagnostics off the owner's pipe during rollback, when QML may
+# already have closed its read end. The supervisor always removes the file.
+cat -- "$errors" >&2
+exit "$status"

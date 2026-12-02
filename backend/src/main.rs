@@ -60,7 +60,7 @@ struct Service {
     shutdown: watch::Receiver<bool>,
 }
 
-struct ServiceLock(#[allow(dead_code)] File);
+struct ServiceLock(File);
 
 fn is_writable_dir(path: &Path) -> bool {
     if !path.is_dir() {
@@ -302,6 +302,7 @@ impl Service {
         args: &[&str],
         deadline: Duration,
         action: Option<(&str, &str)>,
+        lock: Option<&ServiceLock>,
     ) -> Result<Value, Failure> {
         let mut shutdown = self.shutdown.clone();
         if *shutdown.borrow() {
@@ -312,6 +313,7 @@ impl Service {
         }
         let path = self.scripts.join(name);
         let parent_pid = unsafe { libc::getpid() };
+        let lock_fd = lock.map(|lock| lock.0.as_raw_fd());
         let mut command = Command::new(&path);
         command
             .args(args)
@@ -322,6 +324,13 @@ impl Service {
         #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(move || {
+                if let Some(fd) = lock_fd {
+                    // The duplicate keeps the same flock held through helper
+                    // cleanup if the worker dies. Leave 7–9 to the scripts.
+                    if libc::fcntl(fd, libc::F_DUPFD, 10) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 // Ensure helpers receive SIGTERM for BlueZ/audio cleanup even if
                 // the service is abruptly SIGKILLed during shell Process teardown.
                 if libc::prctl(
@@ -529,8 +538,10 @@ impl Service {
     async fn handle(
         &self,
         request: &Request,
-        remaining: Option<Duration>,
+        mutation: Option<(Duration, &ServiceLock)>,
     ) -> Result<Value, Failure> {
+        let remaining = mutation.map(|(remaining, _)| remaining);
+        let lock = mutation.map(|(_, lock)| lock);
         match request.method.as_str() {
             "hello" => Ok(
                 json!({"name":"omarchy-bluetooth-service", "protocolVersion":1,
@@ -542,6 +553,7 @@ impl Service {
                     "bluetooth-audio-profiles",
                     &[],
                     Duration::from_secs(5),
+                    None,
                     None,
                 )
                 .await
@@ -573,6 +585,7 @@ impl Service {
                     &[action, device, path],
                     remaining.unwrap_or(Duration::from_secs(50)),
                     Some((&request.id, device)),
+                    lock,
                 )
                 .await
             }
@@ -646,6 +659,7 @@ impl Service {
                     &[property, path, value],
                     remaining.unwrap_or(Duration::from_secs(8)),
                     None,
+                    lock,
                 )
                 .await
             }
@@ -663,6 +677,7 @@ impl Service {
                     &[device, profile],
                     remaining.unwrap_or(Duration::from_secs(40)),
                     None,
+                    lock,
                 )
                 .await
             }
@@ -680,6 +695,7 @@ impl Service {
                     &["set-policy", device, policy],
                     remaining.unwrap_or(Duration::from_secs(8)),
                     None,
+                    lock,
                 )
                 .await
             }
@@ -770,7 +786,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match acquire_mutation_lock(&worker_service, &request.id, remaining, &mut shutdown)
                     .await
                 {
-                    Ok(_lock) => {
+                    Ok(lock) => {
                         let left = {
                             let mut jobs = worker_service.jobs.lock().await;
                             jobs.get_mut(&request.id).and_then(|job| {
@@ -788,7 +804,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             })
                         };
                         if let Some(left) = left {
-                            worker_service.handle(&request, Some(left)).await
+                            worker_service.handle(&request, Some((left, &lock))).await
                         } else {
                             let jobs = worker_service.jobs.lock().await;
                             if jobs.get(&request.id).is_some_and(|job| job.cancelled) {
@@ -1024,6 +1040,7 @@ mod tests {
                 &["connect", "00:11:22:33:44:55", ""],
                 Duration::from_millis(120),
                 None,
+                None,
             )
             .await
             .unwrap_err();
@@ -1035,6 +1052,7 @@ mod tests {
                 "bluetooth-audio-profile-set",
                 &["00:11:22:33:44:55", "headset"],
                 Duration::from_millis(120),
+                None,
                 None,
             )
             .await

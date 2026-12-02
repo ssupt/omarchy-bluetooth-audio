@@ -675,13 +675,8 @@ Panel {
     // stopped publishing policies in the shared audio-preferences document.
     next[key] = String(policy)
     audioPolicyOverrides = next
-    // Only mark overrides ready immediately when a valid snapshot was already
-    // loaded. Otherwise wait for audioPolicyPreferencesView.reload() to read
-    // the full file so another device's manual override cannot be bypassed.
-    if (hasValidAudioPolicyOverrides) {
-      audioPolicyOverridesReady = true
-      audioPolicyPreferencesError = ""
-    }
+    // Readiness and read errors describe the full document. The reload after
+    // this save will update them and replace any stale overrides.
   }
 
   function stepDeviceAudioPolicy(delta) {
@@ -1124,7 +1119,8 @@ Panel {
   }
 
   function deviceCommand(action, address, devicePath) {
-    return [pluginScript("bluetooth-device-action"), action, address, String(devicePath || "")]
+    return [pluginScript("bluetooth-fallback-operation"), pluginScript("bluetooth-device-action"),
+      action, address, String(devicePath || "")]
   }
 
   function devicePropertyCommand(propertyName, dbusPath, value) {
@@ -1618,7 +1614,7 @@ Panel {
     if (typeof device.cancelPair === "function") device.cancelPair()
     if (bluetoothService && bluetoothService.ready && !deviceActionProc.running)
       bluetoothService.request("device.cancel", { address: String(device.address) })
-    if (deviceActionProc.running) deviceActionProc.signal(15)
+    if (deviceActionProc.running) deviceActionProc.stdinEnabled = false
   }
 
   // Bar widgets are mirrored per monitor. Only the first live mirror applies
@@ -2131,6 +2127,8 @@ Panel {
   // mirrors; only write StopDiscovery directly when this is the final item.
   Component.onDestruction: {
     destroying = true
+    deviceActionProc.stdinEnabled = false
+    policyProfileSwitchProc.stdinEnabled = false
     if (bluetoothService) bluetoothService.unregisterPanel(root)
     var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : []
     var propertyHandedOff = false
@@ -2296,6 +2294,7 @@ Panel {
     property int resultCode: 0
 
     function prepare() {
+      stdinEnabled = true
       collecting = true
       stderrComplete = false
       exitComplete = false
@@ -2466,6 +2465,7 @@ Panel {
       policyProfileSwitchProc.key = key
       policyProfileSwitchProc.operationId = operationId
       policyProfileSwitchProc.command = [
+        root.pluginScript("bluetooth-fallback-operation"),
         root.pluginScript("bluetooth-audio-profile-set"),
         address,
         profile
@@ -2476,6 +2476,7 @@ Panel {
 
   Process {
     id: policyProfileSwitchProc
+    stdinEnabled: true
     property string key: ""
     property int operationId: 0
     onExited: function(exitCode) {

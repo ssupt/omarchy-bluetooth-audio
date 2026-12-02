@@ -100,6 +100,7 @@ ShellRoot {
     property bool forgetConfirmationOpen: false
     property string forgetConfirmationAddress: ""
     property string forgetConfirmationPath: ""
+    property var pendingDeviceProperty: null
     property bool audioProfileMenuOpen: false
     property string devicePropertyError: ""
     property bool deviceDetailsControlsBusy: false
@@ -113,15 +114,7 @@ ShellRoot {
       return dev ? Model.deviceRow(dev) : null
     }
     readonly property bool deviceDetailsOpen: deviceDetailsAddress !== "" || deviceDetailsPath !== ""
-    onDeviceDetailsRowChanged: {
-      if (forgetConfirmationOpen
-          && !deviceByIdentity(forgetConfirmationAddress || deviceDetailsAddress,
-            forgetConfirmationPath || deviceDetailsPath)) {
-        forgetConfirmationOpen = false
-        forgetConfirmationAddress = ""
-        forgetConfirmationPath = ""
-      }
-    }
+    __DETAILS_ROW_HANDLER__
     QtObject {
       id: deviceDetailsView
       function reset() {}
@@ -132,7 +125,6 @@ ShellRoot {
     function closeAudioProfileMenus() {}
     function deviceDisplayName(d) { return d ? d.name : "" }
     function reselectFocusedDevice() {}
-    function restorePanelFocus() {}
     function pendingAction() { return "" }
     function forgetDevice(device) { forgottenPaths = forgottenPaths.concat([device.dbusPath]) }
     function deviceActionFailure(addr) { return failures[Model.normalizedAddress(addr)] || null }
@@ -199,10 +191,13 @@ ShellRoot {
   })
   Timer { interval: 5000; running: true; onTriggered: Qt.exit(1) }
 }
-'''.replace("__METHODS__", "\n".join(panel_method(m) for m in (
+'''.replace("__DETAILS_ROW_HANDLER__", panel_block(
+    r"^  onDeviceDetailsRowChanged: \{\n.*?^  \}", "onDeviceDetailsRowChanged",
+)).replace("__METHODS__", "\n".join(panel_method(m) for m in (
     "deviceByPath", "deviceByAddress", "deviceByIdentity", "deviceFor",
     "openDeviceDetails", "closeDeviceDetails", "sameDetailsTarget",
     "requestForgetConfirmation", "cancelForgetConfirmation", "confirmForgetDevice",
+    "confirmDevicePropertyIfReached", "restorePanelFocus",
     "connectDevice", "retryDeviceAction",
 )))
 
@@ -290,6 +285,9 @@ ShellRoot {
   readonly property string malformedPolicyPath: "__MALFORMED__"
   readonly property string v2PolicyPath: "__V2__"
   readonly property string validManualPolicyPath: "__VALID_MANUAL__"
+  readonly property string repairedPolicyPath: "__REPAIRED__"
+  readonly property string savedAddress: "11:22:33:44:55:66"
+  readonly property string reloadedAddress: "22:33:44:55:66:77"
 
   function check(ok, msg) {
     if (ok) return true
@@ -374,10 +372,22 @@ ShellRoot {
         if (!harness.check(root.audioPolicyPreferencesError !== ""
             && Model.deviceAudioPolicy(root.audioPreferences, "00:11:22:33:44:55") === "manual",
             "Corrupt reload after valid manual load lost manual override")) return
-        // First-run missing file (FileNotFound) IS ready with no error.
+        var readError = root.audioPolicyPreferencesError
+        root.applyAudioPolicyOverride(harness.savedAddress, "output")
+        if (!harness.check(!root.audioPreferencesReady
+            && root.audioPolicyPreferencesError === readError
+            && Model.deviceAudioPolicy(root.audioPreferences, harness.savedAddress) === "output",
+            "Saving one policy hid a failed reload or failed to update the saved device")) return
         harness.stage = 5
-        policyView.path = harness.missingPolicyPath
+        policyView.path = harness.repairedPolicyPath
       } else if (harness.stage === 5 && root.audioPreferencesReady) {
+        if (!harness.check(root.audioPolicyPreferencesError === ""
+            && Model.deviceAudioPolicy(root.audioPreferences, harness.savedAddress) === "output"
+            && Model.deviceAudioPolicy(root.audioPreferences, harness.reloadedAddress) === "output-mic",
+            "A repaired full read did not load the complete policy document")) return
+        harness.stage = 6
+        policyView.path = harness.missingPolicyPath
+      } else if (harness.stage === 6 && root.audioPreferencesReady) {
         if (!harness.check(root.audioPolicyPreferencesError === "",
             "Missing first-run policy file produced an error")) return
         if (!harness.check(Model.deviceAudioPolicy(root.audioPreferences, "00:11:22:33:44:55") === "output-mic",
@@ -392,7 +402,8 @@ ShellRoot {
 '''.replace("__METHODS__", "\n".join(panel_method(m) for m in (
     "fileViewErrorDetail", "isFileNotFoundError",
     "loadAudioPreferences", "handleAudioPreferencesLoadFailed",
-    "loadAudioPolicyOverrides", "handleAudioPolicyOverridesLoadFailed",
+    "loadAudioPolicyOverrides", "handleAudioPolicyOverridesLoadFailed", "cloneMap",
+    "applyAudioPolicyOverride",
 )))
 
 # 4. Fallback profile switch recovery + Late property reply
@@ -805,6 +816,7 @@ with tempfile.TemporaryDirectory(prefix="bluetooth-panel-regressions-") as tempo
         shutil.copy2(ROOT / name, work2 / name)
     (work2 / "bin").mkdir()
     (work2 / "scripts").mkdir()
+    shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", work2 / "scripts")
     shutil.copy2(ROOT / "bin/omarchy-bluetooth-service", work2 / "bin/omarchy-bluetooth-service")
     helper = work2 / "scripts/bluetooth-device-action"
     helper.write_text('''#!/bin/bash
@@ -833,6 +845,9 @@ exit 0
     v2.write_text('{"version":2,"bluetoothAudioPolicies":{"001122334455":"manual"}}\n')
     valid_manual = work3 / "valid-manual.json"
     valid_manual.write_text('{"version":1,"bluetoothAudioPolicies":{"001122334455":"manual"}}\n')
+    repaired = work3 / "repaired.json"
+    repaired.write_text('{"version":1,"bluetoothAudioPolicies":{"001122334455":"manual",'
+                        '"112233445566":"output","223344556677":"output-mic"}}\n')
     missing = work3 / "does-not-exist.json"
     qml7 = (policy_files_qml
             .replace("__SHARED__", str(shared))
@@ -840,6 +855,7 @@ exit 0
             .replace("__UNREADABLE__", str(unreadable))
             .replace("__MALFORMED__", str(malformed))
             .replace("__V2__", str(v2))
+            .replace("__REPAIRED__", str(repaired))
             .replace("__VALID_MANUAL__", str(valid_manual)))
     run_quickshell(work3, qml7, "PASS: policy FileView validation and read failures fail safe")
 
@@ -850,6 +866,7 @@ exit 0
         shutil.copy2(ROOT / name, work4 / name)
     scripts4 = work4 / "scripts"
     scripts4.mkdir()
+    shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", scripts4)
     prof_helper = scripts4 / "bluetooth-audio-profile-set"
     prof_helper.write_text("#!/bin/sh\nsleep .2\nexit 0\n")
     prof_helper.chmod(0o755)

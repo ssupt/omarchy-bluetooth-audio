@@ -229,6 +229,75 @@ printf 'end:%s\\n' "$1" >> "$BT_SHUTDOWN_LOG"
         time.sleep(.02)
     assert "end:connect" not in kill_log.read_text().splitlines(), kill_log.read_text()
 
+    # A new backend must wait for a different operation's rollback even when
+    # only the old helper and its children are alive to hold the service lock.
+    profile_script = root / "scripts/bluetooth-audio-profile-set"
+    profile_script.write_text('''#!/bin/bash
+exec 7>/dev/null 8>/dev/null 9>/dev/null
+child=
+rollback() {
+  if [[ -n $child ]]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
+  printf 'rollback-start\\n' >> "$BT_SHUTDOWN_LOG"
+  for (( attempt = 0; attempt < 150; attempt++ )); do
+    [[ ! -f $BT_ROLLBACK_RELEASE ]] || break
+    sleep .02
+  done
+  printf 'rollback-end\\n' >> "$BT_SHUTDOWN_LOG"
+  exit 130
+}
+trap rollback TERM
+sleep 10 &
+child=$!
+printf 'profile-start\\n' >> "$BT_SHUTDOWN_LOG"
+wait "$child"
+printf 'profile-end\\n' >> "$BT_SHUTDOWN_LOG"
+''')
+    profile_script.chmod(0o755)
+    rollback_log = root / "profile-rollback.log"
+    rollback_release = root / "rollback-release"
+    rollback_env = dict(environment, BT_SHUTDOWN_LOG=str(rollback_log),
+                        BT_ROLLBACK_RELEASE=str(rollback_release))
+    lock_file = root / f"omarchy-bluetooth-service-{os.geteuid()}.lock"
+    with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, env=rollback_env) as killed_profile_backend:
+        send(killed_profile_backend, 1, "profile.set", address="00:11:22:33:44:55", profile="headset")
+        deadline = time.monotonic() + 3
+        while not rollback_log.exists() or "profile-start" not in rollback_log.read_text():
+            assert time.monotonic() < deadline, "profile helper did not start before SIGKILL"
+            time.sleep(.01)
+        killed_profile_backend.kill()
+        killed_profile_backend.wait(timeout=5)
+    try:
+        deadline = time.monotonic() + 3
+        while "rollback-start" not in rollback_log.read_text():
+            assert time.monotonic() < deadline, "profile helper missed parent-death cleanup"
+            time.sleep(.01)
+        with lock_file.open("a+") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("service lock was released with a profile rollback in progress")
+        with subprocess.Popen([root / "bin/omarchy-bluetooth-service", "--stdio"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=rollback_env) as replacement:
+            send(replacement, 1, "device.action", action="disconnect", address="00:11:22:33:44:55")
+            send(replacement, 2, "health")
+            health = receive(replacement)
+            assert health["id"] == "2" and health["result"]["status"] == "ok", health
+            assert rollback_log.read_text().splitlines() == ["profile-start", "rollback-start"]
+            rollback_release.touch()
+            assert receive(replacement)["result"]["outcome"] == "applied"
+            replacement.stdin.close()
+            assert replacement.wait(timeout=5) == 0
+    finally:
+        rollback_release.touch()
+    events = rollback_log.read_text().splitlines()
+    assert events == ["profile-start", "rollback-start", "rollback-end",
+                      "start:disconnect", "end:disconnect"], events
+
     # Closing stdin while commands drain must keep SIGTERM handling active so
     # neither the in-flight connect nor a queued property edit completes.
     eof_log = root / "eof-shutdown.log"
@@ -254,7 +323,6 @@ printf 'end:%s\\n' "$1" >> "$BT_SHUTDOWN_LOG"
     assert eof_events == ["start:connect", "cleanup:connect"], eof_events
 
     # device.cancel must immediately interrupt a mutation waiting on the cross-process lock.
-    lock_file = root / f"omarchy-bluetooth-service-{os.geteuid()}.lock"
     with lock_file.open("a+") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
