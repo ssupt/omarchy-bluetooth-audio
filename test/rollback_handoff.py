@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify audio restoration and mutation ordering across shell/backend restarts."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -135,9 +136,92 @@ def fallback_to_backend(work, env, during_rollback):
     print(f"PASS: fallback cancelled during {stage} before backend disconnect")
 
 
+def backend_shutdown_with_slow_rollback(work, env):
+    env.update(AUDIO_CONTROL_PROFILE_ROLLBACK_DELAY=".8",
+               BLUETOOTH_ACTION_LOG=str(work / "mutations"))
+    audio_lock = work / f"omarchy-audio-mutation-{os.getuid()}.lock"
+    with subprocess.Popen(BACKEND, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, env=env) as backend:
+        backend.stdin.write(frame("profile.set", address=ADDRESS, profile=PROFILE))
+        backend.stdin.flush()
+        wait_for_profile(work / "profile", "new")
+        backend.terminate()
+        assert backend.wait(timeout=9) == 0
+    try:
+        service_lock = work / f"omarchy-bluetooth-service-{os.geteuid()}.lock"
+        with service_lock.open("a+") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("slow rollback lost the service mutation lock")
+        disconnect = frame("device.action", action="disconnect", address=ADDRESS, path=DEVICE)
+        reply = subprocess.run(BACKEND, input=disconnect, text=True, capture_output=True,
+                               env=env, check=True, timeout=16)
+        assert json.loads(reply.stdout)["result"]["outcome"] == "applied", reply
+    finally:
+        subprocess.run(["flock", "-w", "16", audio_lock, "true"], check=True)
+    assert_restored_before(work, f"call org.bluez {DEVICE} org.bluez.Device1 Disconnect")
+    print("PASS: graceful shutdown hands off slow audio rollback before backend disconnect")
+
+
+def fail_profile_switch(work, env):
+    transition = subprocess.run([SCRIPTS / "bluetooth-audio-profile-set", ADDRESS, PROFILE],
+                                env=env, text=True, capture_output=True, timeout=15)
+    assert transition.returncode != 0, transition
+    assert (work / "profile").read_text().strip() == "old"
+    assert not (work / "preferences.json").exists(), transition
+    return (work / "mutations").read_text().splitlines(), transition.stderr
+
+
+def replaced_microphone(work, env, after_write):
+    env.update(AUDIO_CONTROL_PROFILE_REUSE_SOURCE_AFTER=after_write,
+               AUDIO_CONTROL_PROFILE_OLD_SOURCE_UNMUTED="1",
+               AUDIO_CONTROL_PROFILE_NEW_SOURCE_UNMUTED="1",
+               AUDIO_CONTROL_PROFILE_ROLLBACK_SOURCE_READ_FAIL="0")
+    writes, error = fail_profile_switch(work, env)
+    rollback = writes.index("set-card-profile bluez_card.00_11_22_33_44_55 a2dp-sink-aac")
+    assert "Could not restore the new audio input state" in error, error
+    assert not any(write.startswith("set-source-mute ") and write.endswith(" false")
+                   for write in writes[:rollback]), writes
+    expected_volumes = ["set-source-volume bluez_input.example 36%"] \
+        if after_write == "set-source-volume" else []
+    assert [write for write in writes[:rollback] if write.startswith("set-source-volume ")] \
+        == expected_volumes, writes
+    assert "set-source-mute bluez_input.example false" in writes[rollback:], writes
+    print(f"PASS: replacing the microphone after {after_write} prevents stale writes")
+
+
+def failed_stream_inventory_during_cleanup(work, env):
+    env.update(AUDIO_CONTROL_PROFILE_OLD_SOURCE_UNMUTED="1",
+               AUDIO_CONTROL_PROFILE_LOSE_STREAM_INVENTORY="1",
+               AUDIO_CONTROL_PROFILE_FAIL_ONCE_COMMAND="set-sink-input-mute",
+               AUDIO_CONTROL_PROFILE_FAIL_ONCE_STATE=str(work / "profile-failure"))
+    writes, error = fail_profile_switch(work, env)
+    assert "Could not mute the current audio streams" in error, error
+    assert "The previous audio stream state could not be fully restored" in error, error
+    assert writes == ["set-sink-mute 100 true", "set-source-mute 200 true",
+                      "set-sink-input-mute 300 true", "set-sink-mute 100 false",
+                      "set-source-mute bluez_input.example false"], writes
+    print("PASS: pre-switch cleanup restores endpoints when stream inventory fails")
+
+
 for during_rollback in (False, True):
     for scenario in (backend_to_panel, fallback_to_backend):
         with tempfile.TemporaryDirectory(prefix="bluetooth-rollback-") as directory:
             work = Path(directory)
             (work / "profile").write_text("old\n")
             scenario(work, test_environment(work, during_rollback), during_rollback)
+
+for after_write in ("set-sink-volume", "set-source-volume"):
+    with tempfile.TemporaryDirectory(prefix="bluetooth-hotplug-") as directory:
+        work = Path(directory)
+        (work / "profile").write_text("old\n")
+        replaced_microphone(work, test_environment(work, False), after_write)
+
+for scenario in (failed_stream_inventory_during_cleanup, backend_shutdown_with_slow_rollback):
+    with tempfile.TemporaryDirectory(prefix="bluetooth-rollback-") as directory:
+        work = Path(directory)
+        (work / "profile").write_text("old\n")
+        scenario(work, test_environment(work, False))

@@ -1,8 +1,26 @@
 """Extract production Panel QML for the offscreen fixtures."""
 from pathlib import Path
 import re
+import shutil
 
-PANEL = (Path(__file__).resolve().parents[1] / "Panel.qml").read_text()
+ROOT = Path(__file__).resolve().parents[1]
+PANEL = (ROOT / "Panel.qml").read_text()
+
+
+def stage_policy_sources(work, *, fake_devices=False):
+    for name in ("BluetoothAudioPolicyEngine.qml", "BluetoothAudioPolicyRuntime.qml",
+                 "CompanionAudioBridge.qml", "ManualAudioSelection.qml",
+                 "ManualProfileFallback.qml", "Model.js"):
+        shutil.copy2(ROOT / name, work / name)
+    shutil.copytree(ROOT / "runtime", work / "runtime")
+    (work / "scripts").mkdir(exist_ok=True)
+    shutil.copy2(ROOT / "scripts/audio-control-bridge", work / "scripts")
+    if fake_devices:
+        runtime = work / "BluetoothAudioPolicyRuntime.qml"
+        source = runtime.read_text()
+        binding = "readonly property var devices: Bluetooth.devices ? Bluetooth.devices.values : []"
+        assert binding in source
+        runtime.write_text(source.replace(binding, "property var devices: []"))
 
 
 def panel_block(pattern, label):

@@ -27,22 +27,27 @@ card=$("$script_dir/bluetooth-audio-profiles" | jq -r --arg address "$address" -
 # WirePlumber's device.restore-profile policy stores this profile against the
 # individual BlueZ card and restores it the next time that device appears.
 profile_set_pid=
+profile_set_cancelled=false
 cancel_profile_set() {
-  trap ':' INT TERM HUP
-  if [[ -n $profile_set_pid ]]; then
-    kill -TERM "$profile_set_pid" >/dev/null 2>&1 || true
-    wait "$profile_set_pid" >/dev/null 2>&1 || true
-  fi
+  profile_set_cancelled=true
+  [[ -n $profile_set_pid ]] || return 0
+  # The service can exit while the child is still rolling back. Keep waiting
+  # if the service's exit delivers another signal.
+  trap '' INT TERM HUP
+  kill -TERM "$profile_set_pid" >/dev/null 2>&1 || true
+  wait "$profile_set_pid" >/dev/null 2>&1 || true
   exit 130
 }
 trap cancel_profile_set INT TERM HUP
 
 "$script_dir/audio-profile-set" "$card" "$profile" &
 profile_set_pid=$!
+[[ $profile_set_cancelled == false ]] || cancel_profile_set
 profile_set_status=0
 wait "$profile_set_pid" || profile_set_status=$?
 profile_set_pid=
 trap - INT TERM HUP
+[[ $profile_set_cancelled == false ]] || exit 130
 (( profile_set_status == 0 )) || exit "$profile_set_status"
 
 if ! "$script_dir/audio-preferences" set-profile "$address" "$profile"; then

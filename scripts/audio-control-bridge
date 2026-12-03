@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Use the enabled audio companion's public shell and backend interfaces."""
+
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+
+PLUGIN_ID = "ssupt.audio-control"
+BAR_SECTIONS = ("left", "centerBegin", "center", "centerEnd", "right", "tray")
+MAX_FRAME = 256 * 1024
+REQUESTS = {"default.compat", "devices.forget"}
+
+
+def failure(code, message, outcome="rejected"):
+    return {"error": {"code": code, "message": message, "outcome": outcome}}
+
+
+def entry_id(entry):
+    return entry.get("id") if isinstance(entry, dict) else entry
+
+
+def enabled_plugin():
+    plugin = Path.home() / ".config" / "omarchy" / "plugins" / PLUGIN_ID
+    try:
+        manifest = json.loads((plugin / "manifest.json").read_text())
+    except FileNotFoundError:
+        return None
+    if manifest.get("id") != PLUGIN_ID:
+        return None
+
+    # The scoped QML API cannot see other plugins. Ask the running shell for
+    # its effective configuration, including its enabled/disabled overrides.
+    config = json.loads(subprocess.run(
+        ["omarchy-shell", "shell", "listShellConfig"], capture_output=True,
+        check=True, timeout=4,
+    ).stdout)
+    if PLUGIN_ID in config.get("disabledPlugins", []):
+        return None
+    bar = config.get("bar", {})
+    layout = bar.get("layout", {})
+    if (bar.get("id") == PLUGIN_ID
+            or any(isinstance(entry, dict) and entry.get("id") == PLUGIN_ID
+                   for entry in config.get("plugins", []))
+            or any(entry_id(entry) == PLUGIN_ID for section in BAR_SECTIONS
+                   for entry in layout.get(section, []))):
+        return plugin
+    return None
+
+
+def backend_socket(plugin):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    if not runtime.is_absolute():
+        raise ValueError("Missing or invalid XDG_RUNTIME_DIR")
+    directory = runtime / "omarchy-audio-control"
+    try:
+        release = json.loads((plugin / "backend-release.json").read_text())
+        build_id = release.get("buildId")
+        if not isinstance(build_id, str) or re.fullmatch(r"[a-f0-9]{64}", build_id) is None:
+            raise ValueError("Invalid audio release build ID")
+        versioned = directory / f"backend-{build_id[:24]}.sock"
+        if versioned.is_socket():
+            return versioned, build_id[:24]
+    except FileNotFoundError:
+        pass
+    unversioned = directory / "backend.sock"
+    if unversioned.is_socket():
+        return unversioned, None
+    # A companion upgrade replaces the release metadata before the old shell
+    # relay exits. Its socket remains usable until that relay reloads.
+    candidates = []
+    for candidate in directory.glob("backend-*.sock"):
+        match = re.fullmatch(r"backend-([a-f0-9]{24})\.sock", candidate.name)
+        if match and candidate.is_socket():
+            candidates.append((candidate, match[1]))
+            if len(candidates) > 1:
+                raise ValueError("Multiple audio backend sockets")
+    if candidates:
+        return candidates[0]
+    return unversioned, None
+
+
+def exchange(connection, reader, request_id, method, params):
+    frame = json.dumps({"version": 1, "id": request_id, "method": method,
+                        "params": params}).encode("ascii") + b"\n"
+    if len(frame) > MAX_FRAME:
+        raise ValueError("Audio command is too large")
+    connection.sendall(frame)
+    answer = reader.readline(MAX_FRAME + 1)
+    if len(answer) > MAX_FRAME or not answer.endswith(b"\n"):
+        raise ValueError("Incomplete audio response")
+    reply = json.loads(answer)
+    if (not isinstance(reply, dict) or reply.get("version") != 1
+            or reply.get("id") != request_id or "event" in reply
+            or ("result" in reply) == ("error" in reply)):
+        raise ValueError("Unexpected audio response")
+    if "error" in reply:
+        error = reply["error"]
+        if (not isinstance(error, dict) or not isinstance(error.get("code"), str)
+                or not isinstance(error.get("message"), str)
+                or error.get("outcome") not in {"rejected", "unknown"}):
+            raise ValueError("Invalid audio failure response")
+        return {"error": error}
+    return {"result": reply["result"]}
+
+
+def query_backend(plugin, method, params):
+    sent = False
+    try:
+        path, build_prefix = backend_socket(plugin)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(1.5)
+            connection.connect(str(path))
+            with connection.makefile("rb") as reader:
+                greeting = exchange(connection, reader, "bluetooth-hello", "hello", {})
+                hello = greeting.get("result")
+                build_id = hello.get("buildId", "") if isinstance(hello, dict) else ""
+                if (not isinstance(hello, dict) or hello.get("protocolVersion") != 1
+                        or hello.get("name") != "omarchy-audio-service"
+                        or (build_prefix and (not isinstance(build_id, str)
+                            or re.fullmatch(r"[a-f0-9]{64}", build_id) is None
+                            or not build_id.startswith(build_prefix)))
+                        or not isinstance(hello.get("capabilities"), list)):
+                    raise ValueError("Incompatible audio service")
+                capabilities = hello["capabilities"]
+                if method == "status":
+                    return {"result": {"enabled": True, "ready": True,
+                                       "capabilities": capabilities}}
+                if method not in capabilities:
+                    return failure("unsupported", "Audio service does not support this operation")
+                # Once the command may have reached the service, an interrupted
+                # reply must never trigger a retry or a local fallback write.
+                connection.settimeout(30)
+                sent = True
+                return exchange(connection, reader, "bluetooth-request", method, params)
+    except (OSError, ValueError, AttributeError, TypeError):
+        if method == "status":
+            return {"result": {"enabled": True, "capabilities": []}}
+        if sent:
+            return failure("outcome_unknown", "Audio service did not confirm the change", "unknown")
+        return failure("not_ready", "Audio service is unavailable")
+
+
+def main(argv):
+    method = argv[0]
+    try:
+        plugin = enabled_plugin()
+    except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError):
+        return failure("enablement_unknown", "Could not check whether Advanced Audio Control is enabled")
+    if plugin is None:
+        if method == "status":
+            return {"result": {"enabled": False, "capabilities": []}}
+        return failure("disabled", "Advanced Audio Control is disabled")
+    if method == "set-alias":
+        try:
+            subprocess.run([plugin / "scripts" / "audio-app-rules", *argv],
+                           capture_output=True, check=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return failure("alias_failed", "Could not save the audio device alias")
+        return {"result": {"outcome": "applied"}}
+    params = {} if method == "status" else json.loads(argv[1])
+    return query_backend(plugin, method, params)
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if not (args == ["status"] or len(args) == 2 and args[0] in REQUESTS
+            or len(args) == 3 and args[0] == "set-alias"):
+        raise SystemExit("Usage: audio-control-bridge status | METHOD PARAMS_JSON | set-alias NODE LABEL")
+    print(json.dumps(main(args)))

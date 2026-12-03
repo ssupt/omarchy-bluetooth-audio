@@ -314,13 +314,16 @@ impl Service {
         let path = self.scripts.join(name);
         let parent_pid = unsafe { libc::getpid() };
         let lock_fd = lock.map(|lock| lock.0.as_raw_fd());
+        // Audio rollback owns the inherited mutation lock until its final
+        // restore command. It can finish safely after this service exits.
+        let audio_profile = name == "bluetooth-audio-profile-set";
         let mut command = Command::new(&path);
         command
             .args(args)
             .process_group(0)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(!audio_profile);
         #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(move || {
@@ -408,62 +411,41 @@ impl Service {
         };
         let timed_out = matches!(outcome, WaitOutcome::TimedOut);
         let result = match outcome {
-            WaitOutcome::Completed(result) => result,
-            WaitOutcome::TimedOut => {
-                // Give the shell helper time to run its cleanup and profile
-                // rollback traps. An abrupt kill can leave endpoints muted.
+            WaitOutcome::Completed(result) => Ok(result),
+            WaitOutcome::TimedOut | WaitOutcome::Shutdown => {
                 unsafe {
                     libc::kill(pid as i32, libc::SIGTERM);
                 }
-                match tokio::time::timeout(Duration::from_secs(8), &mut wait).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        unsafe {
-                            libc::kill(-(pid as i32), libc::SIGKILL);
-                            libc::kill(pid as i32, libc::SIGKILL);
-                        }
-                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
-                        if action.is_some() {
-                            *self.active_action.lock().await = None;
-                        }
-                        return Err(Failure {
-                            code: "timeout",
-                            message: format!("{name} timed out"),
-                            outcome: "unknown",
-                        });
-                    }
-                }
-            }
-            WaitOutcome::Shutdown => {
-                // Terminate and reap the helper with time for its cleanup trap
-                // before exiting so a restarted service cannot race it.
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-                if tokio::time::timeout(Duration::from_secs(6), &mut wait)
-                    .await
-                    .is_err()
-                {
+
+                let grace = Duration::from_secs(if timed_out { 8 } else { 6 });
+                let cleanup = tokio::time::timeout(grace, &mut wait).await;
+                if cleanup.is_err() && !audio_profile {
                     unsafe {
                         libc::kill(-(pid as i32), libc::SIGKILL);
                         libc::kill(pid as i32, libc::SIGKILL);
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait).await;
                 }
-                if action.is_some() {
-                    *self.active_action.lock().await = None;
+
+                if timed_out {
+                    cleanup.map_err(|_| Failure {
+                        code: "timeout",
+                        message: format!("{name} timed out"),
+                        outcome: "unknown",
+                    })
+                } else {
+                    Err(Failure::rejected(
+                        "cancelled",
+                        "Bluetooth service is shutting down",
+                    ))
                 }
-                return Err(Failure::rejected(
-                    "cancelled",
-                    "Bluetooth service is shutting down",
-                ));
             }
         };
         if action.is_some() {
             *self.active_action.lock().await = None;
         }
         drop(wait);
-        let status = result
+        let status = result?
             .map_err(|error| Failure::unknown(format!("{name} outcome is unknown: {error}")))?;
         if output.len() > MAX_OUTPUT || errors.len() > MAX_FRAME {
             return Err(Failure::rejected(
@@ -484,7 +466,7 @@ impl Service {
                     outcome: "unknown",
                 });
             }
-            if status.code() == Some(2) && name == "bluetooth-audio-profile-set" {
+            if status.code() == Some(2) && audio_profile {
                 return Ok(json!({"outcome":"persistence_failed", "message":message}));
             }
             if name == "bluetooth-device-action" {
@@ -960,9 +942,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(tx);
     if *service.shutdown.borrow() {
         let _ = tokio::time::timeout(Duration::from_millis(250), writer).await;
-        // All helpers are reaped and locks released. Exit directly so Tokio's
-        // blocking stdin thread cannot hold the process open if the parent has
-        // not closed stdin yet.
+        // Any remaining audio cleanup holds the inherited mutation lock.
+        // Exit directly because Tokio's blocking stdin thread may still be
+        // waiting for the parent to close stdin.
         std::process::exit(0);
     }
     tokio::select! {
@@ -1024,7 +1006,24 @@ mod tests {
         );
         write_script(
             "bluetooth-audio-profile-set",
-            "#!/bin/bash\nchild=\ntrap 'if [[ -n $child ]]; then kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; fi; exit 130' TERM\nsleep 10 &\nchild=$!\nwait \"$child\"\n",
+            r#"#!/bin/bash
+cleanup() {
+    kill "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+    for ((attempt = 0; attempt < 250; attempt++)); do
+        if [[ -f $1 ]]; then
+            touch "$2"
+            exit 130
+        fi
+        sleep .05
+    done
+    exit 1
+}
+trap 'cleanup "$@"' TERM
+sleep 10 &
+child=$!
+wait "$child"
+"#,
         );
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let service = Service {
@@ -1047,10 +1046,15 @@ mod tests {
         assert_eq!(action_err.code, "timeout");
         assert_eq!(action_err.outcome, "unknown");
 
+        let release_cleanup = dir.join("release-cleanup");
+        let cleanup_done = dir.join("cleanup-done");
         let profile_err = service
             .script(
                 "bluetooth-audio-profile-set",
-                &["00:11:22:33:44:55", "headset"],
+                &[
+                    release_cleanup.to_str().unwrap(),
+                    cleanup_done.to_str().unwrap(),
+                ],
                 Duration::from_millis(120),
                 None,
                 None,
@@ -1059,6 +1063,16 @@ mod tests {
             .unwrap_err();
         assert_eq!(profile_err.code, "timeout");
         assert_eq!(profile_err.outcome, "unknown");
+
+        assert!(!cleanup_done.exists());
+        std::fs::write(&release_cleanup, "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !cleanup_done.exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("audio cleanup stopped when the service reported timeout");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

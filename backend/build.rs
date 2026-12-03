@@ -80,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from("backend/Cargo.lock"),
         PathBuf::from("backend/build.rs"),
         PathBuf::from("packaging/release.py"),
+        PathBuf::from("runtime/qmldir"),
         PathBuf::from(SOURCES_MANIFEST),
     ];
     files.extend(top_level_sources(root)?);

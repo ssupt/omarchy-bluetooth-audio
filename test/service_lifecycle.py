@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from panel_source import stage_policy_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / 'bin/omarchy-bluetooth-service'
 SCENARIOS = (
@@ -16,15 +18,15 @@ SCENARIOS = (
     ('ServiceConnectionHarness.qml', 'PASS: connection replacement'),
 )
 TEARDOWN_FIXTURE = 'ServiceFallbackTeardownHarness.qml'
+POLICY_FIXTURE = 'PolicyOwnershipHarness.qml'
 
 
 def run_scenario(fixture, expected, *, cancel_status=130, teardown_operation=None):
     with tempfile.TemporaryDirectory(prefix='bluetooth-lifecycle-') as temporary:
         work = Path(temporary)
-        for name in ('Service.qml', 'BluetoothAudioPolicyEngine.qml', 'Model.js'):
-            shutil.copy2(ROOT / name, work / name)
+        stage_policy_sources(work, fake_devices=fixture == POLICY_FIXTURE)
+        shutil.copy2(ROOT / 'Service.qml', work / 'Service.qml')
         shutil.copy2(ROOT / 'test/fixtures' / fixture, work / fixture)
-        (work / 'scripts').mkdir()
         shutil.copy2(ROOT / 'scripts/bluetooth-fallback-operation', work / 'scripts')
         if fixture != TEARDOWN_FIXTURE:
             (work / 'bin').mkdir()
@@ -97,6 +99,7 @@ printf 'late operation\\n' >> "$BT_TEST_LOG"
 
 for fixture, expected in SCENARIOS:
     run_scenario(fixture, expected)
+run_scenario(POLICY_FIXTURE, 'PASS: connect policy ownership survives backend recovery and monitor handoff')
 run_scenario('ServiceConnectionHarness.qml', 'PASS: connection replacement', cancel_status=0)
 for operation in ('connect', 'profile'):
     run_scenario(TEARDOWN_FIXTURE, f'PASS: fallback {operation} cleanup', teardown_operation=operation)

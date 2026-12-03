@@ -14,12 +14,16 @@ python3 "$ROOT/packaging/release.py" --check "$ROOT" || fail "bundled service re
 python3 "$TEST_DIR/release.py" || fail "release verification"
 
 for script in "$ROOT"/scripts/* "$TEST_DIR"/mocks/*; do
-  bash -n "$script" || fail "bash syntax: ${script##*/}"
+  if [[ $(head -n1 "$script") == '#!/bin/bash' ]]; then
+    bash -n "$script" || fail "bash syntax: ${script##*/}"
+  fi
 done
 echo "PASS: helper syntax"
 python3 "$TEST_DIR/backend.py" || fail "Rust command service"
 python3 "$TEST_DIR/rollback_handoff.py" || fail "interrupted audio rollback"
 python3 "$TEST_DIR/device_actions.py" || fail "controller-specific Bluetooth actions"
+python3 "$TEST_DIR/preferences.py" || fail "audio preference document bounds"
+python3 "$TEST_DIR/companion_audio.py" || fail "audio companion integration"
 
 node - "$ROOT/Model.js" "$ROOT" <<'JS'
 const assert = require('node:assert/strict')
@@ -1168,8 +1172,8 @@ set-card-profile bluez_card.00_11_22_33_44_55 headset-head-unit-msbc
 set-sink-mute 101 true
 set-sink-volume 101 42%
 set-sink-mute 101 false
-set-source-volume 200 36%
-set-source-mute 200 true
+set-source-volume bluez_input.example 36%
+set-source-mute bluez_input.example true
 set-sink-input-mute 300 false
 EOF
 )
@@ -1247,12 +1251,12 @@ set-sink-input-mute 300 true
 set-card-profile bluez_card.00_11_22_33_44_55 headset-head-unit-msbc
 set-sink-mute 101 true
 set-sink-mute 103 true
-set-sink-volume 101 42% 30%
-set-sink-mute 101 false
-set-sink-volume 103 17%
-set-sink-mute 103 true
-set-source-volume 200 36%
-set-source-mute 200 true
+set-sink-volume output.one 42% 30%
+set-sink-mute output.one false
+set-sink-volume output.two 17%
+set-sink-mute output.two true
+set-source-volume bluez_input.example 36%
+set-source-mute bluez_input.example true
 set-sink-input-mute 300 false
 EOF
 )
@@ -1336,13 +1340,13 @@ first_source_mute_line=$(rg -n -m1 '^set-source-mute 200 true$' "$profile_log" \
 card_switch_line=$(rg -n -m1 '^set-card-profile ' "$profile_log" | cut -d: -f1)
 new_source_mute_line=$(rg -n '^set-source-mute 200 true$' "$profile_log" \
   | tail -1 | cut -d: -f1)
-source_restore_line=$(rg -n -m1 '^set-source-volume 200 ' "$profile_log" | cut -d: -f1)
+source_restore_line=$(rg -n -m1 '^set-source-volume bluez_input\.example ' "$profile_log" | cut -d: -f1)
 [[ -n $first_source_mute_line && -n $new_source_mute_line \
     && $first_source_mute_line -lt $card_switch_line \
     && $new_source_mute_line -gt $card_switch_line \
     && $new_source_mute_line -lt $source_restore_line ]] \
   || fail "audio inputs were not muted across the profile transition"
-rg -q '^set-source-mute 200 false$' "$profile_log" \
+rg -q '^set-source-mute bluez_input\.example false$' "$profile_log" \
   || fail "audio input mute state was not restored"
 echo "PASS: audio input privacy is preserved during transitions"
 
@@ -1547,8 +1551,8 @@ set-card-profile bluez_card.00_11_22_33_44_55 a2dp-sink-aac
 set-sink-mute 100 true
 set-sink-volume 100 42%
 set-sink-mute 100 false
-set-source-volume 200 36%
-set-source-mute 200 true
+set-source-volume bluez_input.example 36%
+set-source-mute bluez_input.example true
 set-sink-input-mute 300 false
 EOF
 )
@@ -1692,8 +1696,8 @@ set-card-profile bluez_card.00_11_22_33_44_55 a2dp-sink-aac
 set-sink-mute 100 true
 set-sink-volume 100 42%
 set-sink-mute 100 false
-set-source-volume 200 36%
-set-source-mute 200 true
+set-source-volume bluez_input.example 36%
+set-source-mute bluez_input.example true
 set-sink-input-mute 300 false
 EOF
 )
@@ -1736,7 +1740,7 @@ if rg -q '^set-source-volume ' "$profile_log"; then
   fail "new audio input was assigned an invented volume"
 fi
 [[ $(rg -c '^set-source-mute 200 true$' "$profile_log") == 1 \
-    && $(rg -c '^set-source-mute 200 false$' "$profile_log") == 1 ]] \
+    && $(rg -c '^set-source-mute bluez_input\.example false$' "$profile_log") == 1 ]] \
   || fail "new audio input did not regain its first observed mute state"
 jq -e '.bluetoothProfiles == {"001122334455":"headset-head-unit-msbc"}' \
   "$no_source_preferences" >/dev/null || fail "source-less profile transition preference"

@@ -1,5 +1,10 @@
 #!/bin/bash
 
+if [[ -n ${AUDIO_CONTROL_PROFILE_ROLLBACK_DELAY:-} ]] \
+    && grep -q '^set-card-profile .* a2dp-sink-aac$' "$AUDIO_CONTROL_PROFILE_LOG" 2>/dev/null; then
+  sleep "$AUDIO_CONTROL_PROFILE_ROLLBACK_DELAY"
+fi
+
 if [[ $* == "-f json list cards" && -n ${AUDIO_CONTROL_CARD_FIXTURE:-} ]]; then
   if [[ -n ${AUDIO_CONTROL_PROFILE_STATE:-} && -s ${AUDIO_CONTROL_PROFILE_STATE:-} ]]; then
     state=$(<"$AUDIO_CONTROL_PROFILE_STATE")
@@ -110,6 +115,11 @@ if [[ -n ${AUDIO_CONTROL_PROFILE_LOG:-} && -n ${AUDIO_CONTROL_PROFILE_STATE:-} ]
       if [[ $state == new && -n ${AUDIO_CONTROL_PROFILE_READ_DELAY:-} ]]; then
         sleep "$AUDIO_CONTROL_PROFILE_READ_DELAY"
       fi
+      if [[ $state == new && -n ${AUDIO_CONTROL_PROFILE_REUSE_SOURCE_AFTER:-} ]] \
+          && grep -q "^$AUDIO_CONTROL_PROFILE_REUSE_SOURCE_AFTER " "$AUDIO_CONTROL_PROFILE_LOG"; then
+        source_endpoint_card=$(printf \
+          '"properties":{"device.name":"%s","object.serial":"replacement"}' "$card_name")
+      fi
       if [[ $state == new && ${AUDIO_CONTROL_PROFILE_NO_NEW_SOURCE:-0} == 1 ]]; then
         printf '[{"index":201,"name":"bluez_output.example.monitor","monitor_source":"bluez_output.example","properties":{"device.name":"%s","media.class":"Audio/Sink"},"volume":{"mono":{"value_percent":"100%%"}},"mute":false}]\n' "$card_name"
       elif [[ $state == old && ${AUDIO_CONTROL_PROFILE_NO_OLD_SOURCE:-0} == 1 ]]; then
@@ -125,7 +135,10 @@ if [[ -n ${AUDIO_CONTROL_PROFILE_LOG:-} && -n ${AUDIO_CONTROL_PROFILE_STATE:-} ]
       exit 0
       ;;
     "-f json list sink-inputs")
-      if [[ ${AUDIO_CONTROL_PROFILE_INVALID_STREAM:-0} == 1 ]]; then
+      if [[ ${AUDIO_CONTROL_PROFILE_LOSE_STREAM_INVENTORY:-0} == 1 ]] \
+          && grep -q '^set-sink-input-mute ' "$AUDIO_CONTROL_PROFILE_LOG" 2>/dev/null; then
+        exit 1
+      elif [[ ${AUDIO_CONTROL_PROFILE_INVALID_STREAM:-0} == 1 ]]; then
         echo '[{"index":"invalid","sink":100,"mute":false}]'
       elif [[ ${AUDIO_CONTROL_PROFILE_RECREATE_STREAM:-0} == 1 ]]; then
         if [[ $state == old ]]; then stream_serial=1; else stream_serial=2; fi

@@ -77,8 +77,8 @@ current bar position. Disabling or removing it restores the built-in widget.
 omarchy plugin remove ssupt.bluetooth-audio
 ```
 
-Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, `flock`, and
-`setsid`, which are part of a standard Omarchy installation. A prebuilt x86_64
+Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, `flock`,
+`setsid`, and `python3`, which are part of a standard Omarchy installation. A prebuilt x86_64
 Linux command service ships with the plugin.
 
 ## Service architecture
@@ -89,9 +89,10 @@ action can finish after its panel closes; the service retains its outcome and
 shows confirmed success or a useful failure when a panel returns. Audio mode
 changes protect the old volume and mute state while the device switches modes.
 
-With Advanced Audio Control installed, default-device changes wait for that
-service's confirmed result and the live audio state. The panel can still use
-its local helpers when the Bluetooth service is unavailable.
+With Advanced Audio Control enabled, the Bluetooth plugin uses its local
+service socket for confirmed default-device changes and saved-route cleanup.
+Omarchy's shell reports whether the companion is enabled. The Bluetooth panel
+can change audio modes with its supervised helper while its own service is unavailable.
 
 ## Saved preferences
 

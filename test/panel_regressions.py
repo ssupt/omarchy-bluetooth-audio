@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from panel_source import panel_block, panel_method
+from panel_source import panel_block, panel_method, stage_policy_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -204,12 +204,10 @@ ShellRoot {
     Qt.exit(1)
     return false
   }
-  QtObject { id: panel; property bool audioPreferencesReady: false }
   Service {
     id: service
     onReadyChanged: {
       if (!ready || harness.stage !== 0) return
-      registerPanel(panel)
       harness.stage = 1
       if (!harness.check(chooseDeviceConnection("connect", harness.first,
           "/org/bluez/hci1/dev_00_11_22_33_44_55"), "First connect rejected")) return
@@ -394,20 +392,12 @@ ShellRoot {
 )))
 
 # 4. Fallback profile switch recovery + Late property reply
-local_engine_block = panel_block(
-    r"^  BluetoothAudioPolicyEngine \{\n    id: localPolicyEngine\n.*?^  \}",
-    "localPolicyEngine",
-)
-policy_proc_block = panel_block(
-    r"^  Process \{\n    id: policyProfileSwitchProc\n.*?^  \}",
-    "policyProfileSwitchProc",
-)
 prop_timer_block = panel_block(
     r"^  Timer \{\n    id: devicePropertyConfirmTimer\n.*?^  \}",
     "devicePropertyConfirmTimer",
 )
 active_busy_block = panel_block(
-    r"^  readonly property bool activePolicyProfileSwitchBusy:.*?profileSwitchBusy\)",
+    r"^  readonly property bool activePolicyProfileSwitchBusy: policyEngine\.profileSwitchBusy",
     "activePolicyProfileSwitchBusy",
 )
 
@@ -415,6 +405,7 @@ recovery_and_property_qml = r'''
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "runtime" as Runtime
 import "Model.js" as Model
 
 ShellRoot {
@@ -441,17 +432,9 @@ ShellRoot {
     property bool wakeAllowed: false
   }
 
-  BluetoothAudioPolicyEngine {
-    id: fakeSharedEngine
-    controller: root
-    automaticRetries: false
-    preferencesReady: true
-  }
-
   QtObject {
     id: fakeService
     property bool ready: false
-    property var policyEngine: fakeSharedEngine
     function request(method, params, callback) {
       if (method === "device.property") {
         if (params.property === "trusted") harness.trustCallback = callback
@@ -465,8 +448,7 @@ ShellRoot {
     id: root
     property var devices: [dev]
     property var bluetoothService: fakeService
-    readonly property var policyEngine: bluetoothService && bluetoothService.ready
-      ? bluetoothService.policyEngine : localPolicyEngine
+    readonly property var policyEngine: Runtime.BluetoothAudioPolicyRuntime.engine
     __ACTIVE_BUSY__
     property bool audioPreferencesReady: true
     property var audioPreferences: ({
@@ -487,8 +469,7 @@ ShellRoot {
     property int devicePropertySequence: 0
     property string devicePropertyStderr: ""
     property string devicePropertyError: ""
-    function pluginScript(name) { return "__SCRIPTS__/" + name }
-    function publishAudioPolicyApplications() {}
+    function refreshAudioProfiles() {}
     function syncAudioControlAliases() {}
     function deviceDisplayName(d) { return d ? d.name : "" }
     QtObject { id: deviceDetailsView; function updateNameIfIdle() {} }
@@ -500,21 +481,22 @@ ShellRoot {
       function prepare() {}
     }
     Timer { id: audioProfileRefreshTimer; interval: 100 }
-    __LOCAL_ENGINE__
-    __POLICY_PROC__
     __PROP_TIMER__
     __METHODS__
   }
 
   Component.onCompleted: Qt.callLater(function() {
+    Runtime.BluetoothAudioPolicyRuntime.registerPanel(root)
+    var engine = root.policyEngine
     // Start fallback policy profile switch while service is NOT ready,
     // then flip bluetoothService.ready = true before the helper exits.
-    var started = localPolicyEngine.requestProfileSwitch(
+    var started = engine.prepareProfileSwitch(
       "001122334455",
       { address: dev.address },
-      { value: "headset-head-unit-msbc" })
-    if (!harness.check(started && localPolicyEngine.profileSwitchBusy,
+      { value: "headset-head-unit-msbc" }, { connectionEpoch: 0 })
+    if (!harness.check(started && engine.profileSwitchBusy,
         "Fallback profile switch did not start")) return
+    engine.profileSwitchRequested(started.key, started.address, started.profile, started.id)
     fakeService.ready = true
     if (!harness.check(root.activePolicyProfileSwitchBusy,
         "Service recovery dropped profile-switch busy guard while fallback helper was running")) return
@@ -526,11 +508,11 @@ ShellRoot {
     repeat: true
     running: true
     onTriggered: {
-      if (harness.stage === 1 && !policyProfileSwitchProc.running) {
+      if (harness.stage === 1 && !root.policyEngine.profileSwitchBusy) {
         // Switching back to fallback must NOT expose a stuck busy flag.
         fakeService.ready = false
-        if (!harness.check(!localPolicyEngine.profileSwitchBusy && !root.activePolicyProfileSwitchBusy,
-            "Service recovery left localPolicyEngine.profileSwitchBusy stuck true")) return
+        if (!harness.check(!root.activePolicyProfileSwitchBusy,
+            "Service recovery left the policy profile busy")) return
 
         // Early BlueZ update clears Trust edit, Block edit starts,
         // then late Trust reply arrives -> must NOT start Block's confirmation timer!
@@ -575,8 +557,6 @@ ShellRoot {
   Timer { interval: 6000; running: true; onTriggered: Qt.exit(1) }
 }
 '''.replace("__ACTIVE_BUSY__", active_busy_block) \
-   .replace("__LOCAL_ENGINE__", local_engine_block) \
-   .replace("__POLICY_PROC__", policy_proc_block) \
    .replace("__PROP_TIMER__", prop_timer_block) \
    .replace("__METHODS__", "\n".join(panel_method(m) for m in (
        "deviceByPath", "deviceByAddress", "deviceByIdentity", "devicePropertyCommand",
@@ -809,10 +789,9 @@ with tempfile.TemporaryDirectory(prefix="bluetooth-panel-regressions-") as tempo
     # Case 5
     work2 = base / "cancel"
     work2.mkdir()
-    for name in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work2 / name)
+    stage_policy_sources(work2)
+    shutil.copy2(ROOT / "Service.qml", work2 / "Service.qml")
     (work2 / "bin").mkdir()
-    (work2 / "scripts").mkdir()
     shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", work2 / "scripts")
     shutil.copy2(ROOT / "bin/omarchy-bluetooth-service", work2 / "bin/omarchy-bluetooth-service")
     helper = work2 / "scripts/bluetooth-device-action"
@@ -859,23 +838,20 @@ exit 0
     # Case 12 & 13
     work4 = base / "recovery-prop"
     work4.mkdir()
-    for name in ("BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work4 / name)
+    stage_policy_sources(work4)
     scripts4 = work4 / "scripts"
-    scripts4.mkdir()
     shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", scripts4)
     prof_helper = scripts4 / "bluetooth-audio-profile-set"
     prof_helper.write_text("#!/bin/sh\nsleep .2\nexit 0\n")
     prof_helper.chmod(0o755)
-    qml12 = recovery_and_property_qml.replace("__SCRIPTS__", str(scripts4))
-    run_quickshell(work4, qml12,
+    run_quickshell(work4, recovery_and_property_qml,
                    "PASS: fallback profile switch clears busy and late property replies are ignored")
 
     # Case 5: Audit hardening regressions
     work5 = base / "audit-hardening"
     work5.mkdir()
-    for name in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work5 / name)
+    stage_policy_sources(work5)
+    shutil.copy2(ROOT / "Service.qml", work5 / "Service.qml")
     run_quickshell(work5, audit_hardening_qml,
                    "PASS: service callback isolation, dual-adapter actions, and policy safety")
 
@@ -883,10 +859,9 @@ exit 0
     # Quickshell abruptly kills the backend Process on teardown.
     work6 = base / "service-teardown"
     work6.mkdir()
-    for name in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work6 / name)
+    stage_policy_sources(work6)
+    shutil.copy2(ROOT / "Service.qml", work6 / "Service.qml")
     (work6 / "bin").mkdir()
-    (work6 / "scripts").mkdir()
     shutil.copy2(ROOT / "bin/omarchy-bluetooth-service", work6 / "bin/omarchy-bluetooth-service")
     teardown_log = work6 / "teardown.log"
     teardown_helper = work6 / "scripts/bluetooth-device-action"

@@ -20,7 +20,6 @@ TestCase {
     property bool deviceActionBusy: false
     property bool devicePropertyBusy: false
     property string pendingDeviceAction: ""
-    property bool coordinator: true
     property var device: ({
       address: "00:11:22:33:44:55",
       connected: true
@@ -46,7 +45,6 @@ TestCase {
       deviceActionBusy = false
       devicePropertyBusy = false
       pendingDeviceAction = ""
-      coordinator = true
       device = { address: "00:11:22:33:44:55", connected: true }
       sinkNode = null
       sourceNode = null
@@ -60,7 +58,6 @@ TestCase {
       sourceCalls = 0
     }
 
-    function isAudioPolicyCoordinator() { return coordinator }
     function deviceByAddress(address) { return device }
     function bluetoothAudioSink(deviceValue) { return sinkNode }
     function bluetoothAudioSource(deviceValue) { return sourceNode }
@@ -281,16 +278,16 @@ TestCase {
     compare(Object.keys(engine.pendingApplications).length, 0)
   }
 
-  function test_shadowQueueWaitsUntilThisMirrorBecomesCoordinator() {
-    mockController.coordinator = false
+  function test_pendingPolicyWaitsForAController() {
     queue("output")
     mockController.sinkNode = { id: 1, name: "bluez_output.test" }
 
+    engine.controller = null
     engine.applyPending()
     compare(mockController.sinkCalls, 0)
     verify(engine.pendingApplications["001122334455"] !== undefined)
 
-    mockController.coordinator = true
+    engine.controller = mockController
     engine.applyPending()
     compare(mockController.sinkCalls, 1)
     engine.applyPending()
@@ -380,6 +377,59 @@ TestCase {
     mockController.sinkCallback({ outcome: "applied" }, null)
     engine.applyPending()
     compare(Object.keys(engine.pendingApplications).length, 0)
+  }
+
+  function test_duplicateReplyCannotSettleRetryOnSameConnection() {
+    queue("output")
+    mockController.autoCompleteDefaults = false
+    mockController.sinkNode = { id: 1, name: "bluez_output.test" }
+    engine.applyPending()
+    var staleCallback = mockController.sinkCallback
+    staleCallback(null, { code: "busy", outcome: "rejected" })
+    engine.applyPending()
+    compare(mockController.sinkCalls, 2)
+
+    staleCallback(null, { code: "timeout", outcome: "unknown" })
+    compare(engine.defaultError, "")
+    verify(engine.hasPending)
+
+    mockController.sinkCallback({ outcome: "applied" }, null)
+    engine.applyPending()
+    compare(engine.hasPending, false)
+  }
+
+  function test_unavailableDefaultServiceAllowsBoundedRetry() {
+    queue("output")
+    mockController.autoCompleteDefaults = false
+    mockController.sinkNode = { id: 1, name: "bluez_output.test" }
+    engine.applyPending()
+    mockController.sinkCallback(null, { code: "not_ready", outcome: "rejected" })
+    engine.applyPending()
+    compare(mockController.sinkCalls, 1)
+    compare(engine.defaultError, "")
+
+    engine.pendingApplications["001122334455"].defaultRetryAt = 0
+    engine.applyPending()
+    compare(mockController.sinkCalls, 2)
+    mockController.sinkCallback({ outcome: "applied" }, null)
+    engine.applyPending()
+    compare(engine.hasPending, false)
+  }
+
+  function test_missingDefaultReplyRetiresWithoutRetry() {
+    queue("output")
+    mockController.autoCompleteDefaults = false
+    mockController.sinkNode = { id: 1, name: "bluez_output.test" }
+    engine.applyPending()
+    engine.pendingApplications["001122334455"].defaultDeadline = Date.now() - 1
+    engine.applyPending()
+
+    compare(engine.hasPending, false)
+    compare(engine.defaultError, "Bluetooth audio default outcome is unknown")
+    mockController.sinkCallback({ outcome: "applied" }, null)
+    engine.applyPending()
+    compare(engine.hasPending, false)
+    compare(mockController.sinkCalls, 1)
   }
 
   function test_persistenceFailureIsVisibleAfterStateConfirmation() {

@@ -52,6 +52,7 @@ def source_files(root: Path) -> list[Path]:
         Path("backend/Cargo.lock"),
         Path("backend/build.rs"),
         Path("packaging/release.py"),
+        Path("runtime/qmldir"),
         SOURCES_MANIFEST,
     ]
     files += top_level_sources(root)

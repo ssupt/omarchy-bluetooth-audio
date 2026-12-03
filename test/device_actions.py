@@ -38,6 +38,18 @@ with tempfile.TemporaryDirectory(prefix="bluetooth-device-actions-") as temporar
         f"call org.bluez {DEVICE} org.bluez.Device1 Connect",
     ], calls
 
+    # rfkill can report success as soon as a different controller powers up.
+    for action, method in (("connect", "Connect"), ("pair", "Pair")):
+        result, calls = run(action, BLUETOOTH_ACTION_BUS_POWERED="false")
+        power_target = f"set-property org.bluez {ADAPTER} org.bluez.Adapter1 Powered b true"
+        assert result.returncode == 0, result.stderr
+        assert calls.index("power on") < calls.index(power_target) < calls.index(
+            f"call org.bluez {DEVICE} org.bluez.Device1 {method}"), calls
+        result, calls = run(action, BLUETOOTH_ACTION_BUS_POWERED="false",
+                            BLUETOOTH_ACTION_BUS_FAIL_METHOD="Powered")
+        assert result.returncode != 0 and power_target in calls, (result.stderr, calls)
+        assert not any(call.startswith("call ") for call in calls), calls
+
     # Ordinary reconnects must preserve existing Trust instead of re-enabling it.
     result, calls = run("connect")
     assert result.returncode == 0, result.stderr
