@@ -40,6 +40,10 @@ ShellRoot {
   function expect(condition, message) {
     if (!condition) throw new Error(message)
   }
+  function currentOptionVisible(list) {
+    var option = list.currentItem
+    return option && option.y >= list.contentY && option.y + option.height <= list.contentY + list.height
+  }
   function exercise() {
     var menu = input.findChild(row, "audioDropdownPopup")
     var trigger = menu.parent
@@ -56,6 +60,24 @@ ShellRoot {
     expect(corner.x >= 0 && corner.y >= 0 && corner.x + menu.contentItem.width <= win.width
       && corner.y + menu.contentItem.height <= trigger.mapToItem(win.contentItem, 0, 0).y,
       "The menu should fit above a trigger at the bottom of the window")
+
+    for (var handoff of [false, true]) {
+      for (var ch of "play") input.keyClick(ch)
+      input.tryVerify(() => list.count === 11 && list.currentIndex === 10 && currentOptionVisible(list),
+        1000, "Filtering should keep the selected result visible")
+      if (handoff) {
+        list.positionViewAtBeginning()
+        expect(!currentOptionVisible(list), "Scrolling can move the selected result out of view")
+        input.keyClick(Qt.Key_Down)
+        expect(list.activeFocus && currentOptionVisible(list), "Down should focus the visible selected result")
+      }
+      input.keyClick(Qt.Key_Return)
+      expect(!menu.visible && root.writes.join() === row.dev.address + "/mode-11",
+        "Enter should apply the visible selected result once")
+      root.writes = []
+      row.toggleProfileMenu()
+      input.tryVerify(() => menu.opened && search.activeFocus)
+    }
 
     for (var ch of "mic head") input.keyClick(ch)
     input.tryVerify(() => list.count === 1)

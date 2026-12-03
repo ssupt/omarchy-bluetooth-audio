@@ -551,6 +551,9 @@ rollback_profile() {
 
 cleanup_transition() {
   local status=$?
+  # Teardown can arrive after a failed switch has already started restoring
+  # audio. Catch cancellation here so timeout and pactl keep their defaults.
+  trap ':' INT TERM HUP
   trap - EXIT
   # The backend may have died and closed stderr. Finish restoring streams even
   # if writing a rollback diagnostic hits a broken pipe.

@@ -249,7 +249,7 @@ Item {
 
         onOpened: {
           focusOptions()
-          if (list.currentIndex >= 0) list.positionViewAtIndex(list.currentIndex, ListView.Contain)
+          list.revealSelection()
         }
 
         // The trigger can move while a scroll view is still decelerating.
@@ -284,6 +284,7 @@ Item {
               if (list.count > 0) {
                 if (list.currentIndex < 0) menu.move(1)
                 list.keyboardNavigating = true
+                list.revealSelection()
                 list.forceActiveFocus()
               }
             }
@@ -342,7 +343,14 @@ Item {
               var selected = model.findIndex(function(option) { return root.isSelected(option) })
               currentIndex = selected >= 0 || !search.text || count === 0 ? selected : 0
             }
-            onModelChanged: restoreSelection()
+            function revealSelection() {
+              if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+            }
+            onModelChanged: {
+              restoreSelection()
+              // The model reset can move the viewport after currentIndex changes.
+              if (menu.visible) Qt.callLater(revealSelection)
+            }
 
             HoverHandler {
               id: listHover
