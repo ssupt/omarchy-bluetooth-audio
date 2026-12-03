@@ -200,20 +200,16 @@ CursorSurface {
       anchors.verticalCenter: parent.verticalCenter
       visible: row.profileMenuAvailable && !row.recoveryVisible
       rowHeight: Style.spacing.controlHeight
-      popupRowHeight: Style.space(36)
       popupDirection: {
         var position = controller.bar ? controller.bar.position : "left"
         if (position === "top") return "down"
         if (position === "bottom") return "up"
         return position === "right" ? "left" : "right"
       }
-      popupSideAlignment: "center"
-      popupAnchorHeight: row.height
-      popupWidth: Style.space(300)
-      popupGap: Style.space(6)
       chevronOnly: true
       triggerChrome: hasCursor
-      tooltipText: "Preferred audio mode"
+      label: "Preferred audio mode"
+      showLabel: false
       value: row.currentProfileName
       options: row.profileOptions
       hasCursor: row.rowSelected && controller.focusedAction === "profile"

@@ -1,8 +1,12 @@
 AudioDropdown.qml
 BluetoothAudioPolicyEngine.qml
+BluetoothAudioPolicyRuntime.qml
 BluetoothDeviceDetails.qml
 BluetoothDeviceIcon.qml
 BluetoothDeviceRow.qml
+CompanionAudioBridge.qml
+ManualAudioSelection.qml
+ManualProfileFallback.qml
 Model.js
 Panel.qml
 RfkillMonitor.qml

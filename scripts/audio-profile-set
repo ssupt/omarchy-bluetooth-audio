@@ -209,54 +209,55 @@ transition_complete=false
 rollback_attempted=false
 restore_endpoint_mutes() {
   local kind=$1
-  local states=$2
-  local endpoint_index endpoint_muted
+  local filter=$2
+  local states=$3
+  local state
   local failed=false
 
-  while IFS=$'\t' read -r endpoint_index endpoint_muted; do
-    # Only unmuted endpoints were changed during preparation.
-    [[ $endpoint_muted == false ]] || continue
-    run_pactl "set-${kind}-mute" "$endpoint_index" false \
-      >/dev/null 2>&1 || failed=true
-  done < <(jq -r '.[] | [.index, .mute] | @tsv' <<<"$states")
+  # Only unmuted endpoints were changed during preparation.
+  while IFS= read -r state; do
+    write_live_endpoint "$kind" "$filter" "$active_profile" "$state" mute false || failed=true
+  done < <(jq -c '.[] | select(.mute == false)' <<<"$states")
+  [[ $failed == false ]]
+}
+
+restore_stream_mutes() {
+  local input current_sink_inputs current_input_index
+  local failed=false
+
+  (( ${#old_sink_inputs[@]} > 0 )) || return 0
+  current_sink_inputs=$(read_endpoints sink-inputs) || return 1
+  for (( input = 0; input < ${#old_sink_inputs[@]}; input++ )); do
+    # Already-muted streams were never changed during preparation.
+    [[ ${old_sink_input_mutes[$input]} == false ]] || continue
+    # A surviving stream may move to another index as endpoints are recreated.
+    current_input_index=$(jq -er \
+        --argjson index "${old_sink_inputs[$input]}" \
+        --arg serial "${old_sink_input_serials[$input]}" '
+          first(.[]
+            | select((.index | type) == "number")
+            | select(
+                if $serial == "" then .index == $index
+                else ((.properties["object.serial"]
+                  // .properties["object.id"] // "") | tostring) == $serial
+                end)
+            | .index) // empty
+        ' <<<"$current_sink_inputs") || current_input_index=
+    if [[ -n $current_input_index ]]; then
+      run_pactl set-sink-input-mute "$current_input_index" false \
+        >/dev/null 2>&1 || failed=true
+    fi
+  done
   [[ $failed == false ]]
 }
 
 restore_old_state() {
-  local input current_sink_inputs current_input_index
   local failed=false
 
-  if (( ${#old_sink_inputs[@]} > 0 )); then
-    current_sink_inputs=$(read_endpoints sink-inputs) || return 1
-    for (( input = 0; input < ${#old_sink_inputs[@]}; input++ )); do
-      # Already-muted streams were never changed during preparation.
-      [[ ${old_sink_input_mutes[$input]} == false ]] || continue
-      # Streams may legitimately close or be renumbered while endpoints are
-      # recreated. Follow a surviving object's serial to its current index; a
-      # vanished or replacement stream must keep its own mute state.
-      current_input_index=$(jq -er \
-          --argjson index "${old_sink_inputs[$input]}" \
-          --arg serial "${old_sink_input_serials[$input]}" '
-            first(.[]
-              | select((.index | type) == "number")
-              | select(
-                  if $serial == "" then .index == $index
-                  else ((.properties["object.serial"]
-                    // .properties["object.id"] // "") | tostring) == $serial
-                  end)
-              | .index) // empty
-          ' <<<"$current_sink_inputs") || current_input_index=
-      if [[ -n $current_input_index ]]; then
-        run_pactl set-sink-input-mute \
-          "$current_input_index" "${old_sink_input_mutes[$input]}" \
-          >/dev/null 2>&1 || failed=true
-      fi
-    done
-  fi
-
+  restore_stream_mutes || failed=true
   if [[ $profile_changed == false ]]; then
-    restore_endpoint_mutes sink "$old_sink_states" || failed=true
-    restore_endpoint_mutes source "$old_source_states" || failed=true
+    restore_endpoint_mutes sink "$endpoint_filter" "$old_sink_states" || failed=true
+    restore_endpoint_mutes source "$source_filter" "$old_source_states" || failed=true
   fi
   [[ $failed == false ]]
 }
@@ -295,14 +296,26 @@ live_endpoint_matches() {
   ' <<<"$live_states" >/dev/null
 }
 
+write_live_endpoint() {
+  local kind=$1 filter=$2 expected_profile=$3 state=$4 operation=$5
+  shift 5
+  local target
+
+  # Use the verified name so a different endpoint that takes the numeric
+  # index after the live check cannot receive the write.
+  target=$(jq -r 'if .name == "" then .index else .name end' <<<"$state") || return 1
+  live_endpoint_matches "$kind" "$filter" "$expected_profile" "$state" || return 1
+  run_pactl "set-${kind}-${operation}" "$target" "$@" >/dev/null 2>&1
+}
+
 restore_new_endpoint_states() {
   local kind=$1
   local old_states=$2
   local first_states=$3
   local current_states=$4
-  local verify_profile=${5:-}
-  local verify_filter=${6:-}
-  local count position new_state saved_state endpoint_index endpoint_muted
+  local verify_profile=$5
+  local verify_filter=$6
+  local count position new_state saved_state endpoint_muted
   local initial_mute saved_count new_channel_count
   local -a saved_volumes volume_arguments
 
@@ -310,7 +323,6 @@ restore_new_endpoint_states() {
   for (( position = 0; position < count; position++ )); do
     new_state=$(jq -c --argjson position "$position" \
       '.[$position]' <<<"$current_states") || return 1
-    endpoint_index=$(jq -r '.index' <<<"$new_state") || return 1
     saved_state=$(jq -cn \
       --argjson old "$old_states" \
       --argjson current "$new_state" \
@@ -333,17 +345,11 @@ restore_new_endpoint_states() {
       else
         volume_arguments=("${saved_volumes[0]}")
       fi
-      if [[ -n $verify_profile ]]; then
-        live_endpoint_matches "$kind" "$verify_filter" "$verify_profile" "$new_state" || return 1
-      fi
-      run_pactl "set-${kind}-volume" "$endpoint_index" \
-        "${volume_arguments[@]}" >/dev/null 2>&1 || return 1
+      write_live_endpoint "$kind" "$verify_filter" "$verify_profile" "$new_state" \
+        volume "${volume_arguments[@]}" || return 1
       endpoint_muted=$(jq -r '.mute' <<<"$saved_state") || return 1
-      if [[ -n $verify_profile ]]; then
-        live_endpoint_matches "$kind" "$verify_filter" "$verify_profile" "$new_state" || return 1
-      fi
-      run_pactl "set-${kind}-mute" "$endpoint_index" "$endpoint_muted" \
-        >/dev/null 2>&1 || return 1
+      write_live_endpoint "$kind" "$verify_filter" "$verify_profile" "$new_state" \
+        mute "$endpoint_muted" || return 1
       continue
     fi
 
@@ -360,11 +366,8 @@ restore_new_endpoint_states() {
         then $initial.mute else empty end
     ' <<<"$first_states") || return 1
     if [[ $initial_mute == false ]]; then
-      if [[ -n $verify_profile ]]; then
-        live_endpoint_matches "$kind" "$verify_filter" "$verify_profile" "$new_state" || return 1
-      fi
-      run_pactl "set-${kind}-mute" "$endpoint_index" false \
-        >/dev/null 2>&1 || return 1
+      write_live_endpoint "$kind" "$verify_filter" "$verify_profile" "$new_state" \
+        mute false || return 1
     fi
   done
 }
@@ -551,7 +554,13 @@ rollback_profile() {
 
 cleanup_transition() {
   local status=$?
+  # Teardown can arrive after a failed switch has already started restoring
+  # audio. Catch cancellation here so timeout and pactl keep their defaults.
+  trap ':' INT TERM HUP
   trap - EXIT
+  # The backend may have died and closed stderr. Finish restoring streams even
+  # if writing a rollback diagnostic hits a broken pipe.
+  trap '' PIPE
   if [[ $profile_changed == true && $transition_complete == false
       && $rollback_attempted == false ]]; then
     rollback_attempted=true
@@ -764,18 +773,22 @@ if [[ -n $transition_error ]]; then
 fi
 
 if ! restore_new_endpoint_states sink "$old_sink_states" \
-  "$first_new_sink_states" "$new_sink_states"; then
+  "$first_new_sink_states" "$new_sink_states" "$profile" "$endpoint_filter"; then
   echo "Could not restore the new audio output state" >&2
   exit 1
 fi
 if ! restore_new_endpoint_states source "$old_source_states" \
-  "$first_new_source_states" "$new_source_states"; then
+  "$first_new_source_states" "$new_source_states" "$profile" "$source_filter"; then
   echo "Could not restore the new audio input state" >&2
   exit 1
 fi
 
 if ! restore_old_state; then
   echo "Could not restore the previous audio stream state" >&2
+  exit 1
+fi
+if ! confirm_live_card_profile "$profile"; then
+  echo "The audio card changed before the profile switch completed" >&2
   exit 1
 fi
 transition_complete=true

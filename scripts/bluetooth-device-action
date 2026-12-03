@@ -196,6 +196,7 @@ failure_message() {
     *)
       detail=$(printf '%s\n' "$output" | awk 'NF { line=$0 } END { print line }')
       case "$phase" in
+        power) printf 'Could not power on the Bluetooth adapter%s\n' "${detail:+: $detail}" ;;
         pair) printf 'Could not pair with the device%s\n' "${detail:+: $detail}" ;;
         connect) printf 'Could not connect to the device%s\n' "${detail:+: $detail}" ;;
         disconnect) printf 'Could not disconnect the device%s\n' "${detail:+: $detail}" ;;
@@ -222,6 +223,7 @@ run_control() {
       disconnect) command=(busctl call org.bluez "$device_path" org.bluez.Device1 Disconnect) ;;
       remove) command=(busctl call org.bluez "$adapter_path" org.bluez.Adapter1 RemoveDevice o "$device_path") ;;
       trust) command=(busctl set-property org.bluez "$device_path" org.bluez.Device1 Trusted b true) ;;
+      power) command=(busctl set-property org.bluez "$adapter_path" org.bluez.Adapter1 Powered b true) ;;
       *) return 1 ;;
     esac
   fi
@@ -294,12 +296,17 @@ bluetoothctl_has_device_header() {
   return 1
 }
 
+adapter_powered() {
+  local state
+  state=$(timeout --kill-after=1s 2s busctl get-property \
+    org.bluez "$adapter_path" org.bluez.Adapter1 Powered 2>/dev/null 9>&-) || return 1
+  [[ $state == "b true" ]]
+}
+
 ensure_powered() {
   local state powered
   if [[ -n $device_path ]]; then
-    state=$(timeout --kill-after=1s 2s busctl get-property \
-      org.bluez "$adapter_path" org.bluez.Adapter1 Powered 2>/dev/null 9>&-) || state=
-    [[ $state == "b true" ]] && return 0
+    adapter_powered && return 0
   else
     state=$(timeout --kill-after=1s 2s bluetoothctl show 2>/dev/null 9>&- | strip_terminal_codes) || state=
     powered=$(bluetoothctl_bool_property "$state" Powered) || powered=
@@ -311,14 +318,16 @@ ensure_powered() {
   local power_status=0
   wait "$active_control_pid" || power_status=$?
   active_control_pid=
+  if [[ -n $device_path ]]; then
+    # The helper unblocks rfkill and considers any powered controller a success.
+    # Check the device's own adapter after rfkill, and power it if needed.
+    adapter_powered || run_control power 5
+    return
+  fi
   if (( power_status != 0 )); then
     echo "The Bluetooth adapter could not be powered on." >&2
     return 1
   fi
-  # omarchy-bluetooth-power waits for a powered controller and handles
-  # multi-controller machines. A second default-controller-only check would
-  # incorrectly reject a device owned by another powered adapter; the actual
-  # pair/connect command remains the authoritative readiness check.
 }
 
 ensure_not_blocked() {

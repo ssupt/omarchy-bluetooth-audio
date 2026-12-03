@@ -1,15 +1,18 @@
 import QtQuick
 import Quickshell
+import "runtime" as Runtime
 
 ShellRoot {
   id: harness
   property int phase: 0
   property int firstPid: 0
   property bool forgetBridgeVerified: false
+  readonly property var policyRuntime: Runtime.BluetoothAudioPolicyRuntime
 
   QtObject {
     id: fakeAudio
     property bool ready: false
+    property bool disabled: false
     property var capabilities: ["devices.forget"]
     property var requests: []
     function request(method, params, callback) {
@@ -18,11 +21,6 @@ ShellRoot {
       return "mock"
     }
   }
-  QtObject {
-    id: fakeShell
-    function serviceFor(id) { return id === "ssupt.audio-control" ? fakeAudio : null }
-  }
-
   QtObject {
     id: firstPanel
     property bool audioPreferencesReady: false
@@ -34,14 +32,16 @@ ShellRoot {
 
   Service {
     id: service
-    shell: fakeShell
+    audioControlService: fakeAudio
     onReadyChanged: {
       if (!ready) {
         if (harness.phase === 1) harness.phase = 2
         return
       }
       if (harness.phase === 2) {
-        if (controller !== replacementPanel || panels.length !== 1
+        if (harness.policyRuntime.controller !== replacementPanel
+            || harness.policyRuntime.panels.length !== 1
+            || policyEngine !== harness.policyRuntime.engine
             || !harness.forgetBridgeVerified) {
           console.error("Panel handoff was lost during service restart")
           Qt.exit(1)
@@ -81,11 +81,12 @@ ShellRoot {
           return
         }
         harness.firstPid = result.pid
-        registerPanel(firstPanel)
-        registerPanel(firstPanel)
-        registerPanel(replacementPanel)
-        unregisterPanel(firstPanel)
-        if (controller !== replacementPanel || panels.length !== 1) {
+        harness.policyRuntime.registerPanel(firstPanel)
+        harness.policyRuntime.registerPanel(firstPanel)
+        harness.policyRuntime.registerPanel(replacementPanel)
+        harness.policyRuntime.unregisterPanel(firstPanel)
+        if (harness.policyRuntime.controller !== replacementPanel
+            || harness.policyRuntime.panels.length !== 1) {
           console.error("Replacement panel did not take ownership")
           Qt.exit(1)
           return
@@ -132,7 +133,7 @@ ShellRoot {
     interval: 15000
     running: true
     onTriggered: {
-      console.error("Bluetooth service did not complete its lifecycle test")
+      console.error("Bluetooth service did not complete its lifecycle test at phase " + harness.phase)
       Qt.exit(1)
     }
   }

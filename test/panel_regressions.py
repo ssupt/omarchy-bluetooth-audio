@@ -2,27 +2,14 @@
 """Targeted QML regression fixtures for panel, service, and policy edge cases."""
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
 import time
 
+from panel_source import panel_block, panel_method, stage_policy_sources
+
 ROOT = Path(__file__).resolve().parents[1]
-PANEL = (ROOT / "Panel.qml").read_text()
-
-
-def panel_method(name):
-    match = re.search(r"^  function " + re.escape(name) + r"\(.*?^  \}",
-                      PANEL, re.M | re.S)
-    assert match, f"Missing Panel.qml method: {name}"
-    return match.group(0)
-
-
-def panel_block(pattern, label):
-    match = re.search(pattern, PANEL, re.M | re.S)
-    assert match, f"Missing Panel.qml block: {label}"
-    return match.group(0)
 
 
 # 1. Multi-adapter identity & confirmation expiration + Retry Pair Again
@@ -100,6 +87,7 @@ ShellRoot {
     property bool forgetConfirmationOpen: false
     property string forgetConfirmationAddress: ""
     property string forgetConfirmationPath: ""
+    property var pendingDeviceProperty: null
     property bool audioProfileMenuOpen: false
     property string devicePropertyError: ""
     property bool deviceDetailsControlsBusy: false
@@ -113,15 +101,7 @@ ShellRoot {
       return dev ? Model.deviceRow(dev) : null
     }
     readonly property bool deviceDetailsOpen: deviceDetailsAddress !== "" || deviceDetailsPath !== ""
-    onDeviceDetailsRowChanged: {
-      if (forgetConfirmationOpen
-          && !deviceByIdentity(forgetConfirmationAddress || deviceDetailsAddress,
-            forgetConfirmationPath || deviceDetailsPath)) {
-        forgetConfirmationOpen = false
-        forgetConfirmationAddress = ""
-        forgetConfirmationPath = ""
-      }
-    }
+    __DETAILS_ROW_HANDLER__
     QtObject {
       id: deviceDetailsView
       function reset() {}
@@ -132,7 +112,6 @@ ShellRoot {
     function closeAudioProfileMenus() {}
     function deviceDisplayName(d) { return d ? d.name : "" }
     function reselectFocusedDevice() {}
-    function restorePanelFocus() {}
     function pendingAction() { return "" }
     function forgetDevice(device) { forgottenPaths = forgottenPaths.concat([device.dbusPath]) }
     function deviceActionFailure(addr) { return failures[Model.normalizedAddress(addr)] || null }
@@ -199,10 +178,13 @@ ShellRoot {
   })
   Timer { interval: 5000; running: true; onTriggered: Qt.exit(1) }
 }
-'''.replace("__METHODS__", "\n".join(panel_method(m) for m in (
+'''.replace("__DETAILS_ROW_HANDLER__", panel_block(
+    r"^  onDeviceDetailsRowChanged: \{\n.*?^  \}", "onDeviceDetailsRowChanged",
+)).replace("__METHODS__", "\n".join(panel_method(m) for m in (
     "deviceByPath", "deviceByAddress", "deviceByIdentity", "deviceFor",
     "openDeviceDetails", "closeDeviceDetails", "sameDetailsTarget",
     "requestForgetConfirmation", "cancelForgetConfirmation", "confirmForgetDevice",
+    "confirmDevicePropertyIfReached", "restorePanelFocus",
     "connectDevice", "retryDeviceAction",
 )))
 
@@ -222,12 +204,10 @@ ShellRoot {
     Qt.exit(1)
     return false
   }
-  QtObject { id: panel; property bool audioPreferencesReady: false }
   Service {
     id: service
     onReadyChanged: {
       if (!ready || harness.stage !== 0) return
-      registerPanel(panel)
       harness.stage = 1
       if (!harness.check(chooseDeviceConnection("connect", harness.first,
           "/org/bluez/hci1/dev_00_11_22_33_44_55"), "First connect rejected")) return
@@ -290,6 +270,9 @@ ShellRoot {
   readonly property string malformedPolicyPath: "__MALFORMED__"
   readonly property string v2PolicyPath: "__V2__"
   readonly property string validManualPolicyPath: "__VALID_MANUAL__"
+  readonly property string repairedPolicyPath: "__REPAIRED__"
+  readonly property string savedAddress: "11:22:33:44:55:66"
+  readonly property string reloadedAddress: "22:33:44:55:66:77"
 
   function check(ok, msg) {
     if (ok) return true
@@ -374,10 +357,22 @@ ShellRoot {
         if (!harness.check(root.audioPolicyPreferencesError !== ""
             && Model.deviceAudioPolicy(root.audioPreferences, "00:11:22:33:44:55") === "manual",
             "Corrupt reload after valid manual load lost manual override")) return
-        // First-run missing file (FileNotFound) IS ready with no error.
+        var readError = root.audioPolicyPreferencesError
+        root.applyAudioPolicyOverride(harness.savedAddress, "output")
+        if (!harness.check(!root.audioPreferencesReady
+            && root.audioPolicyPreferencesError === readError
+            && Model.deviceAudioPolicy(root.audioPreferences, harness.savedAddress) === "output",
+            "Saving one policy hid a failed reload or failed to update the saved device")) return
         harness.stage = 5
-        policyView.path = harness.missingPolicyPath
+        policyView.path = harness.repairedPolicyPath
       } else if (harness.stage === 5 && root.audioPreferencesReady) {
+        if (!harness.check(root.audioPolicyPreferencesError === ""
+            && Model.deviceAudioPolicy(root.audioPreferences, harness.savedAddress) === "output"
+            && Model.deviceAudioPolicy(root.audioPreferences, harness.reloadedAddress) === "output-mic",
+            "A repaired full read did not load the complete policy document")) return
+        harness.stage = 6
+        policyView.path = harness.missingPolicyPath
+      } else if (harness.stage === 6 && root.audioPreferencesReady) {
         if (!harness.check(root.audioPolicyPreferencesError === "",
             "Missing first-run policy file produced an error")) return
         if (!harness.check(Model.deviceAudioPolicy(root.audioPreferences, "00:11:22:33:44:55") === "output-mic",
@@ -392,24 +387,17 @@ ShellRoot {
 '''.replace("__METHODS__", "\n".join(panel_method(m) for m in (
     "fileViewErrorDetail", "isFileNotFoundError",
     "loadAudioPreferences", "handleAudioPreferencesLoadFailed",
-    "loadAudioPolicyOverrides", "handleAudioPolicyOverridesLoadFailed",
+    "loadAudioPolicyOverrides", "handleAudioPolicyOverridesLoadFailed", "cloneMap",
+    "applyAudioPolicyOverride",
 )))
 
 # 4. Fallback profile switch recovery + Late property reply
-local_engine_block = panel_block(
-    r"^  BluetoothAudioPolicyEngine \{\n    id: localPolicyEngine\n.*?^  \}",
-    "localPolicyEngine",
-)
-policy_proc_block = panel_block(
-    r"^  Process \{\n    id: policyProfileSwitchProc\n.*?^  \}",
-    "policyProfileSwitchProc",
-)
 prop_timer_block = panel_block(
     r"^  Timer \{\n    id: devicePropertyConfirmTimer\n.*?^  \}",
     "devicePropertyConfirmTimer",
 )
 active_busy_block = panel_block(
-    r"^  readonly property bool activePolicyProfileSwitchBusy:.*?profileSwitchBusy\)",
+    r"^  readonly property bool activePolicyProfileSwitchBusy: policyEngine\.profileSwitchBusy",
     "activePolicyProfileSwitchBusy",
 )
 
@@ -417,6 +405,7 @@ recovery_and_property_qml = r'''
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "runtime" as Runtime
 import "Model.js" as Model
 
 ShellRoot {
@@ -443,17 +432,9 @@ ShellRoot {
     property bool wakeAllowed: false
   }
 
-  BluetoothAudioPolicyEngine {
-    id: fakeSharedEngine
-    controller: root
-    automaticRetries: false
-    preferencesReady: true
-  }
-
   QtObject {
     id: fakeService
     property bool ready: false
-    property var policyEngine: fakeSharedEngine
     function request(method, params, callback) {
       if (method === "device.property") {
         if (params.property === "trusted") harness.trustCallback = callback
@@ -467,8 +448,7 @@ ShellRoot {
     id: root
     property var devices: [dev]
     property var bluetoothService: fakeService
-    readonly property var policyEngine: bluetoothService && bluetoothService.ready
-      ? bluetoothService.policyEngine : localPolicyEngine
+    readonly property var policyEngine: Runtime.BluetoothAudioPolicyRuntime.engine
     __ACTIVE_BUSY__
     property bool audioPreferencesReady: true
     property var audioPreferences: ({
@@ -489,8 +469,7 @@ ShellRoot {
     property int devicePropertySequence: 0
     property string devicePropertyStderr: ""
     property string devicePropertyError: ""
-    function pluginScript(name) { return "__SCRIPTS__/" + name }
-    function publishAudioPolicyApplications() {}
+    function refreshAudioProfiles() {}
     function syncAudioControlAliases() {}
     function deviceDisplayName(d) { return d ? d.name : "" }
     QtObject { id: deviceDetailsView; function updateNameIfIdle() {} }
@@ -502,21 +481,22 @@ ShellRoot {
       function prepare() {}
     }
     Timer { id: audioProfileRefreshTimer; interval: 100 }
-    __LOCAL_ENGINE__
-    __POLICY_PROC__
     __PROP_TIMER__
     __METHODS__
   }
 
   Component.onCompleted: Qt.callLater(function() {
+    Runtime.BluetoothAudioPolicyRuntime.registerPanel(root)
+    var engine = root.policyEngine
     // Start fallback policy profile switch while service is NOT ready,
     // then flip bluetoothService.ready = true before the helper exits.
-    var started = localPolicyEngine.requestProfileSwitch(
+    var started = engine.prepareProfileSwitch(
       "001122334455",
       { address: dev.address },
-      { value: "headset-head-unit-msbc" })
-    if (!harness.check(started && localPolicyEngine.profileSwitchBusy,
+      { value: "headset-head-unit-msbc" }, { connectionEpoch: 0 })
+    if (!harness.check(started && engine.profileSwitchBusy,
         "Fallback profile switch did not start")) return
+    engine.profileSwitchRequested(started.key, started.address, started.profile, started.id)
     fakeService.ready = true
     if (!harness.check(root.activePolicyProfileSwitchBusy,
         "Service recovery dropped profile-switch busy guard while fallback helper was running")) return
@@ -528,11 +508,11 @@ ShellRoot {
     repeat: true
     running: true
     onTriggered: {
-      if (harness.stage === 1 && !policyProfileSwitchProc.running) {
+      if (harness.stage === 1 && !root.policyEngine.profileSwitchBusy) {
         // Switching back to fallback must NOT expose a stuck busy flag.
         fakeService.ready = false
-        if (!harness.check(!localPolicyEngine.profileSwitchBusy && !root.activePolicyProfileSwitchBusy,
-            "Service recovery left localPolicyEngine.profileSwitchBusy stuck true")) return
+        if (!harness.check(!root.activePolicyProfileSwitchBusy,
+            "Service recovery left the policy profile busy")) return
 
         // Early BlueZ update clears Trust edit, Block edit starts,
         // then late Trust reply arrives -> must NOT start Block's confirmation timer!
@@ -577,8 +557,6 @@ ShellRoot {
   Timer { interval: 6000; running: true; onTriggered: Qt.exit(1) }
 }
 '''.replace("__ACTIVE_BUSY__", active_busy_block) \
-   .replace("__LOCAL_ENGINE__", local_engine_block) \
-   .replace("__POLICY_PROC__", policy_proc_block) \
    .replace("__PROP_TIMER__", prop_timer_block) \
    .replace("__METHODS__", "\n".join(panel_method(m) for m in (
        "deviceByPath", "deviceByAddress", "deviceByIdentity", "devicePropertyCommand",
@@ -792,6 +770,16 @@ def run_quickshell(work, qml_text, expected, env_extra=None):
 with tempfile.TemporaryDirectory(prefix="bluetooth-panel-regressions-") as temporary:
     base = Path(temporary)
 
+    dropdown = base / "profile-dropdown"
+    dropdown.mkdir()
+    shell = Path(os.environ.get("AUDIO_TEST_OMARCHY_SHELL", "/usr/share/omarchy/shell"))
+    for name in ("Commons", "Ui"):
+        (dropdown / name).symlink_to(shell / name, target_is_directory=True)
+    for name in ("AudioDropdown.qml", "BluetoothDeviceRow.qml", "BluetoothDeviceIcon.qml", "Model.js"):
+        shutil.copy2(ROOT / name, dropdown / name)
+    run_quickshell(dropdown, (ROOT / "test/fixtures/ProfileDropdownHarness.qml").read_text(),
+                   "PASS: Bluetooth profile dropdown", env_extra={"QT_QUICK_BACKEND": "software"})
+
     # Case 1 & 15
     work1 = base / "identity"
     work1.mkdir()
@@ -801,10 +789,10 @@ with tempfile.TemporaryDirectory(prefix="bluetooth-panel-regressions-") as tempo
     # Case 5
     work2 = base / "cancel"
     work2.mkdir()
-    for name in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work2 / name)
+    stage_policy_sources(work2)
+    shutil.copy2(ROOT / "Service.qml", work2 / "Service.qml")
     (work2 / "bin").mkdir()
-    (work2 / "scripts").mkdir()
+    shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", work2 / "scripts")
     shutil.copy2(ROOT / "bin/omarchy-bluetooth-service", work2 / "bin/omarchy-bluetooth-service")
     helper = work2 / "scripts/bluetooth-device-action"
     helper.write_text('''#!/bin/bash
@@ -833,6 +821,9 @@ exit 0
     v2.write_text('{"version":2,"bluetoothAudioPolicies":{"001122334455":"manual"}}\n')
     valid_manual = work3 / "valid-manual.json"
     valid_manual.write_text('{"version":1,"bluetoothAudioPolicies":{"001122334455":"manual"}}\n')
+    repaired = work3 / "repaired.json"
+    repaired.write_text('{"version":1,"bluetoothAudioPolicies":{"001122334455":"manual",'
+                        '"112233445566":"output","223344556677":"output-mic"}}\n')
     missing = work3 / "does-not-exist.json"
     qml7 = (policy_files_qml
             .replace("__SHARED__", str(shared))
@@ -840,28 +831,27 @@ exit 0
             .replace("__UNREADABLE__", str(unreadable))
             .replace("__MALFORMED__", str(malformed))
             .replace("__V2__", str(v2))
+            .replace("__REPAIRED__", str(repaired))
             .replace("__VALID_MANUAL__", str(valid_manual)))
     run_quickshell(work3, qml7, "PASS: policy FileView validation and read failures fail safe")
 
     # Case 12 & 13
     work4 = base / "recovery-prop"
     work4.mkdir()
-    for name in ("BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work4 / name)
+    stage_policy_sources(work4)
     scripts4 = work4 / "scripts"
-    scripts4.mkdir()
+    shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", scripts4)
     prof_helper = scripts4 / "bluetooth-audio-profile-set"
     prof_helper.write_text("#!/bin/sh\nsleep .2\nexit 0\n")
     prof_helper.chmod(0o755)
-    qml12 = recovery_and_property_qml.replace("__SCRIPTS__", str(scripts4))
-    run_quickshell(work4, qml12,
+    run_quickshell(work4, recovery_and_property_qml,
                    "PASS: fallback profile switch clears busy and late property replies are ignored")
 
     # Case 5: Audit hardening regressions
     work5 = base / "audit-hardening"
     work5.mkdir()
-    for name in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work5 / name)
+    stage_policy_sources(work5)
+    shutil.copy2(ROOT / "Service.qml", work5 / "Service.qml")
     run_quickshell(work5, audit_hardening_qml,
                    "PASS: service callback isolation, dual-adapter actions, and policy safety")
 
@@ -869,10 +859,9 @@ exit 0
     # Quickshell abruptly kills the backend Process on teardown.
     work6 = base / "service-teardown"
     work6.mkdir()
-    for name in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-        shutil.copy2(ROOT / name, work6 / name)
+    stage_policy_sources(work6)
+    shutil.copy2(ROOT / "Service.qml", work6 / "Service.qml")
     (work6 / "bin").mkdir()
-    (work6 / "scripts").mkdir()
     shutil.copy2(ROOT / "bin/omarchy-bluetooth-service", work6 / "bin/omarchy-bluetooth-service")
     teardown_log = work6 / "teardown.log"
     teardown_helper = work6 / "scripts/bluetooth-device-action"

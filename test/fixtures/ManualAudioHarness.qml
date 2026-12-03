@@ -15,8 +15,14 @@ ShellRoot {
   QtObject {
     id: fakeAudio
     property bool ready: true
+    property bool disabled: false
     property var capabilities: ["default.compat"]
     property var requests: []
+    readonly property bool manualAudioBusy: selection.busy
+    readonly property string manualAudioError: selection.error
+    function selectDeviceAudio(address, output, input) {
+      return selection.select(output, input)
+    }
     function request(method, params, callback) {
       requests = requests.concat([{ method: method, params: params, callback: callback }])
       return "mock-" + requests.length
@@ -25,9 +31,9 @@ ShellRoot {
       requests[index].callback(result, failure)
     }
   }
-  QtObject {
-    id: fakeShell
-    function serviceFor(id) { return id === "ssupt.audio-control" ? fakeAudio : null }
+  ManualAudioSelection {
+    id: selection
+    transport: fakeAudio
   }
   Component {
     id: disposablePanel
@@ -42,7 +48,7 @@ ShellRoot {
   }
   Service {
     id: service
-    shell: fakeShell
+    audioControlService: fakeAudio
   }
 
   Component.onCompleted: Qt.callLater(function() {
@@ -66,6 +72,9 @@ ShellRoot {
         { id: 12, name: "bluez_output.test", previous: "old-output" },
         { id: 13, name: "bluez_input.test", previous: "old-input" })
       fakeAudio.complete(1, { outcome: "applied" }, null)
+      if (!check(!service.selectDeviceAudio("11:22:33:44:55:66",
+          { id: 14, name: "another-output", previous: "old-output" }, null),
+          "A concurrent selection was admitted while waiting for the microphone")) return
       if (!check(fakeAudio.requests.length === 3 && service.manualAudioBusy
           && fakeAudio.requests[2].params.direction === "input"
           && fakeAudio.requests[2].params.previous === "old-input",
@@ -92,8 +101,12 @@ ShellRoot {
         { id: 13, name: "bluez_input.test", previous: "old-input" })
       fakeAudio.complete(5, { outcome: "applied" }, null)
       fakeAudio.ready = false
+      if (!check(service.manualAudioBusy, "A readiness probe interrupted the in-flight socket request")) return
+      fakeAudio.complete(6, null, {
+        outcome: "unknown", message: "Audio service did not confirm the change"
+      })
       if (!check(!service.manualAudioBusy
-          && service.manualAudioError.indexOf("could not be confirmed") !== -1,
+          && service.manualAudioError.indexOf("did not confirm") !== -1,
           "Audio-service reload lost the in-flight microphone result")) return
       var error = service.manualAudioError
       fakeAudio.complete(6, { outcome: "applied" }, null)

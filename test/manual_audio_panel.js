@@ -1,4 +1,4 @@
-// Run the real Panel click handler with a captured, service-owned request.
+// Run the real Panel click handler with its captured companion request.
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
@@ -13,18 +13,18 @@ function click(source) {
   const context = {
     audioProfileChangeBusy: false, deviceActionBusy: false,
     devicePropertyBusy: false, manualAudioBusy: false,
-    pendingAction: () => '', audioControlDefaultBridgeReady: true,
+    pendingAction: () => '', audioControlRoutesDefaults: true,
     defaultAudioSink: { name: 'old-output' },
     defaultAudioSource: { name: 'old-input' },
     bluetoothAudioSink: () => ({ id: 12, name: 'bluez_output.test' }),
     bluetoothAudioSource: () => source,
-    bluetoothService: {
+    audioControlService: {
       selectDeviceAudio(address, output, input) {
         calls.push({ address, output, input })
       }
     },
-    setDefaultAudioSink: () => assert.fail('Manual output bypassed the service'),
-    setDefaultAudioSource: () => assert.fail('Manual input bypassed the service'),
+    setDefaultAudioSink: () => assert.fail('Manual output bypassed the companion'),
+    setDefaultAudioSource: () => assert.fail('Manual input bypassed the companion'),
     audioProfileSetError: 'old error'
   }
   vm.createContext(context)
@@ -45,4 +45,4 @@ result = click(null)
 assert.equal(result.calls.length, 1)
 assert.equal(result.calls[0].input, null)
 
-console.log('PASS: manual Use for audio routes captured defaults through the shared service')
+console.log('PASS: manual Use for audio routes captured defaults through the shared companion bridge')

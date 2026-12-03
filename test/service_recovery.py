@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
+from panel_source import stage_policy_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 PANEL = (ROOT / "Panel.qml").read_text()
@@ -53,6 +54,7 @@ ShellRoot {
       property var pendingAudioProfile: null
       property var unconfirmedAudioProfile: null
       property string audioProfileSetError: ""
+      property string fallbackManualProfileError: ""
       property string audioProfileReadError: ""
       property var audioProfiles: ({})
       property var connectedDevices: [{address:"00:11:22:33:44:55", connected:true}]
@@ -155,6 +157,7 @@ ShellRoot {
   }
   QtObject {
     id: fakeAudio
+    property bool disabled: false
     property bool ready: true
     property var capabilities: ["devices.forget"]
     property var seen: ({})
@@ -170,8 +173,7 @@ ShellRoot {
       return "mock"
     }
   }
-  QtObject { id: fakeShell; function serviceFor(id) { return fakeAudio } }
-  Service { id: service; shell: fakeShell }
+  Service { id: service; audioControlService: fakeAudio }
   Timer {
     interval: 50; repeat: true; running: true
     onTriggered: {
@@ -212,6 +214,7 @@ ShellRoot {
 state_qml = r'''
 import QtQuick
 import Quickshell
+import "runtime" as Runtime
 import "Model.js" as Model
 ShellRoot {
   id: harness
@@ -255,8 +258,9 @@ ShellRoot {
     onTriggered: {
       if (harness.stage === 0) {
         service.policyEngine.automaticRetries = false
-        service.registerPanel(root)
+        Runtime.BluetoothAudioPolicyRuntime.registerPanel(root)
         service.devices = [device]
+        Runtime.BluetoothAudioPolicyRuntime.devices = [device]
         harness.stage = 1
       } else if (harness.stage === 1) {
         service.deviceActionResults = {
@@ -324,8 +328,8 @@ ShellRoot {
 for name, qml in (("profile", profile_qml), ("forget", forget_qml), ("state", state_qml)):
     with tempfile.TemporaryDirectory(prefix="bluetooth-service-recovery-") as temporary:
         work = Path(temporary)
-        for filename in ("Service.qml", "BluetoothAudioPolicyEngine.qml", "Model.js"):
-            shutil.copy2(ROOT / filename, work / filename)
+        stage_policy_sources(work, fake_devices=name == "state")
+        shutil.copy2(ROOT / "Service.qml", work / "Service.qml")
         if name == "state":
             # Inject fake device QObjects while retaining the service's real
             # per-device signal subscriptions and reconciliation behavior.
@@ -335,7 +339,7 @@ for name, qml in (("profile", profile_qml), ("forget", forget_qml), ("state", st
             assert binding in source
             service.write_text(source.replace(binding, "property var devices: []"))
         (work / "bin").mkdir()
-        (work / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts/bluetooth-fallback-operation", work / "scripts")
         shutil.copy2(ROOT / "bin/omarchy-bluetooth-service",
                      work / "bin/omarchy-bluetooth-service")
         helper = work / "scripts/bluetooth-audio-profile-set"

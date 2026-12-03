@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import "runtime" as Runtime
 
 ShellRoot {
   id: harness
@@ -10,6 +11,7 @@ ShellRoot {
   QtObject {
     id: fakeAudio
     property bool ready: true
+    property bool disabled: false
     property var capabilities: ["devices.forget"]
     property var requests: []
     function request(method, params, callback) {
@@ -17,10 +19,6 @@ ShellRoot {
       callback({ outcome: "applied" }, null)
       return "mock"
     }
-  }
-  QtObject {
-    id: fakeShell
-    function serviceFor(id) { return id === "ssupt.audio-control" ? fakeAudio : null }
   }
   QtObject {
     id: survivingPanel
@@ -42,22 +40,22 @@ ShellRoot {
   }
   Service {
     id: service
-    shell: fakeShell
+    audioControlService: fakeAudio
     onReadyChanged: {
       if (!ready || harness.started) return
       harness.started = true
       harness.initiator = disposablePanel.createObject(service)
-      registerPanel(harness.initiator)
-      registerPanel(survivingPanel)
+      Runtime.BluetoothAudioPolicyRuntime.registerPanel(harness.initiator)
+      Runtime.BluetoothAudioPolicyRuntime.registerPanel(survivingPanel)
       harness.initiator.forget()
-      unregisterPanel(harness.initiator)
+      Runtime.BluetoothAudioPolicyRuntime.unregisterPanel(harness.initiator)
       // The audio plugin reloads while the Bluetooth helper is in flight.
       fakeAudio.ready = false
     }
     onDeviceActionFinished: function(operation, result, failure) {
       harness.completions += 1
       if (failure || !result || result.outcome !== "applied"
-          || operation.action !== "forget" || controller !== survivingPanel
+          || operation.action !== "forget" || Runtime.BluetoothAudioPolicyRuntime.controller !== survivingPanel
           || Object.keys(deviceActions).length !== 0
           || fakeAudio.requests.length !== 0
           || pendingAudioForgets.length !== 1

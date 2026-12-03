@@ -7,6 +7,7 @@ import Quickshell.Services.Pipewire
 import qs.Ui
 import qs.Commons
 import qs.Commons as Commons
+import "runtime" as Plugin
 import "Model.js" as Model
 
 Panel {
@@ -71,29 +72,23 @@ Panel {
   // power to the radio, so the adapter vanishes from BlueZ instead of reading
   // Powered: no. Track the block so "off" still shows and can be switched on.
   readonly property bool radioBlocked: rfkillMonitor.softwareBlocked
-  readonly property var bluetoothService: bar && bar.shell
+  readonly property var bluetoothService: bar && bar.shell && typeof bar.shell.serviceFor === "function"
     ? bar.shell.serviceFor("ssupt.bluetooth-audio") : null
-  readonly property bool manualAudioBusy: !!bluetoothService
-    && bluetoothService.manualAudioBusy
-  readonly property string manualAudioError: bluetoothService
-    ? bluetoothService.manualAudioError : ""
-  readonly property string manualProfileError: bluetoothService
-    ? bluetoothService.manualProfileError : ""
-  readonly property string audioForgetError: bluetoothService
-    ? bluetoothService.audioForgetError : ""
+  property string fallbackManualProfileError: ""
+  property int fallbackManualProfileSequence: 0
+  property string fallbackAudioForgetError: ""
+  readonly property bool manualAudioBusy: audioControlService.manualAudioBusy
+  readonly property string manualAudioError: audioControlService.manualAudioError
+  readonly property string manualProfileError: bluetoothService && bluetoothService.manualProfileError
+    ? bluetoothService.manualProfileError : fallbackManualProfileError
+  readonly property string audioForgetError: bluetoothService && bluetoothService.audioForgetError
+    ? bluetoothService.audioForgetError : fallbackAudioForgetError
   onBluetoothServiceChanged: {
-    if (bluetoothService) {
-      bluetoothService.registerPanel(root)
+    if (bluetoothService)
       adoptManualProfileOperation(bluetoothService.manualProfileOperation)
-    }
   }
   Connections {
     target: root.bluetoothService
-    function onReadyChanged() {
-      if (root.bluetoothService && !root.bluetoothService.ready
-          && typeof localPolicyEngine !== "undefined")
-        localPolicyEngine.initializeDevices(root.devices)
-    }
     function onManualProfileOperationChanged() {
       if (root.bluetoothService)
         root.adoptManualProfileOperation(root.bluetoothService.manualProfileOperation)
@@ -103,8 +98,7 @@ Panel {
         root.finishAudioProfileOperation(root.bluetoothService.manualProfileResult)
     }
   }
-  readonly property var policyEngine: bluetoothService && bluetoothService.ready
-    ? bluetoothService.policyEngine : localPolicyEngine
+  readonly property var policyEngine: Plugin.BluetoothAudioPolicyRuntime.engine
 
   // True while this instance owes BlueZ a StopDiscovery: set when it starts
   // discovery (or opens onto a session already running) and cleared once
@@ -126,11 +120,6 @@ Panel {
     if (!configHome) configHome = Quickshell.env("HOME") + "/.config"
     return configHome + "/omarchy/bluetooth-audio-policies.json"
   }
-  readonly property string audioControlManifestPath: {
-    var configHome = Quickshell.env("XDG_CONFIG_HOME")
-    if (!configHome) configHome = Quickshell.env("HOME") + "/.config"
-    return configHome + "/omarchy/plugins/ssupt.audio-control/manifest.json"
-  }
   readonly property string audioControlRulesPath: {
     var configHome = Quickshell.env("XDG_CONFIG_HOME")
     if (!configHome) configHome = Quickshell.env("HOME") + "/.config"
@@ -147,14 +136,11 @@ Panel {
   property bool audioPolicyOverridesReady: false
   readonly property bool audioPreferencesReady: sharedAudioPreferencesReady
     && audioPolicyOverridesReady
-  readonly property var audioPluginRegistry: bar && bar.shell ? bar.shell.pluginRegistry : null
-  property bool audioControlInstalled: false
-  readonly property var audioControlService: bar && bar.shell
-    ? bar.shell.serviceFor("ssupt.audio-control") : null
-  readonly property bool audioControlDefaultBridgeReady: !!audioControlService
-    && audioControlService.ready && Array.isArray(audioControlService.capabilities)
-    && audioControlService.capabilities.indexOf("default.compat") !== -1
-  onAudioPluginRegistryChanged: Qt.callLater(function() { root.refreshAudioControlInstalled() })
+  readonly property var audioControlService: Plugin.CompanionAudioBridge
+  readonly property bool audioControlInstalled: audioControlService.enabled
+  readonly property bool audioControlRoutesDefaults: !audioControlService.disabled
+    && (!audioControlService.ready
+      || audioControlService.capabilities.indexOf("default.compat") !== -1)
   onAudioControlInstalledChanged: {
     if (!audioControlInstalled && headerIndex === 0) headerIndex = 1
     if (audioControlInstalled) audioControlAliasSyncTimer.restart()
@@ -182,13 +168,12 @@ Panel {
   property var unconfirmedAudioProfile: null
   property bool audioProfileMenuOpen: false
   readonly property bool userAudioProfileChangeBusy: pendingAudioProfile !== null
+    || manualProfileFallback.collecting
     || (!!bluetoothService && bluetoothService.manualProfileBusy)
-  readonly property bool activePolicyProfileSwitchBusy: localPolicyEngine.profileSwitchBusy
-    || policyProfileSwitchProc.running
-    || (!!bluetoothService && !!bluetoothService.policyEngine
-      && bluetoothService.policyEngine.profileSwitchBusy)
+  readonly property bool activePolicyProfileSwitchBusy: policyEngine.profileSwitchBusy
   readonly property bool audioProfileCommandBusy: (!!bluetoothService
-    && bluetoothService.manualProfileBusy) || activePolicyProfileSwitchBusy
+    && bluetoothService.manualProfileBusy) || manualProfileFallback.collecting
+    || activePolicyProfileSwitchBusy
   readonly property bool localAudioProfileChangeBusy: userAudioProfileChangeBusy
     || activePolicyProfileSwitchBusy
   // PipeWire cards are global while this widget is mirrored per monitor. Read
@@ -208,10 +193,6 @@ Panel {
   function pluginScript(name) {
     var url = String(Qt.resolvedUrl("scripts/" + name))
     return decodeURIComponent(url.replace(/^file:\/\//, ""))
-  }
-
-  function audioControlScript(name) {
-    return audioControlManifestPath.replace(/\/manifest\.json$/, "") + "/scripts/" + name
   }
 
   // The name this panel displays for a device. With the companion enabled
@@ -579,16 +560,6 @@ Panel {
     audioPolicyOverridesReady = false
   }
 
-  function refreshAudioControlInstalled() {
-    if (audioPluginRegistry && audioPluginRegistry.installedPlugins
-        && typeof audioPluginRegistry.isEnabled === "function") {
-      audioControlInstalled = !!audioPluginRegistry.installedPlugins["ssupt.audio-control"]
-        && audioPluginRegistry.isEnabled("ssupt.audio-control")
-      return
-    }
-    if (!audioControlCheckProc.running) audioControlCheckProc.running = true
-  }
-
   function bluetoothAudioSink(device) {
     return Model.findBluetoothAudioSink(audioSinks(), device, connectedDevices)
   }
@@ -675,13 +646,8 @@ Panel {
     // stopped publishing policies in the shared audio-preferences document.
     next[key] = String(policy)
     audioPolicyOverrides = next
-    // Only mark overrides ready immediately when a valid snapshot was already
-    // loaded. Otherwise wait for audioPolicyPreferencesView.reload() to read
-    // the full file so another device's manual override cannot be bypassed.
-    if (hasValidAudioPolicyOverrides) {
-      audioPolicyOverridesReady = true
-      audioPolicyPreferencesError = ""
-    }
+    // Readiness and read errors describe the full document. The reload after
+    // this save will update them and replace any stale overrides.
   }
 
   function stepDeviceAudioPolicy(delta) {
@@ -782,22 +748,24 @@ Panel {
     }
     if (!available) return
     audioProfileSetError = ""
-    if (!bluetoothService || !bluetoothService.setManualAudioProfile(address, profile))
-      audioProfileSetError = "Bluetooth service is unavailable"
+    fallbackManualProfileError = ""
+    if (bluetoothService) {
+      if (!bluetoothService.setManualAudioProfile(address, profile))
+        audioProfileSetError = "Could not start the Bluetooth audio mode change"
+      return
+    }
+    var operation = {
+      id: --fallbackManualProfileSequence, address: String(address), profile: String(profile),
+      connectionEpoch: policyEngine.connectionEpoch(address)
+    }
+    adoptManualProfileOperation(operation)
+    manualProfileFallback.operation = operation
+    manualProfileFallback.start(operation)
   }
 
   function finishAudioProfileOperation(result) {
     if (!result) return
     var operation = pendingAudioProfile || unconfirmedAudioProfile
-    var expectedEpoch = result.localConnectionEpoch !== undefined
-      ? result.localConnectionEpoch
-      : (operation && operation.id === result.id
-        ? operation.localConnectionEpoch : result.connectionEpoch)
-    if ((result.outcome === "applied" || result.outcome === "persistence_failed")
-        && (!bluetoothService || !bluetoothService.ready)
-        && typeof localPolicyEngine !== "undefined"
-        && typeof localPolicyEngine.noteManualProfileSelection === "function")
-      localPolicyEngine.noteManualProfileSelection(result.address, expectedEpoch)
     if (operation && operation.id === result.id
         && result.outcome !== "applied" && result.outcome !== "persistence_failed") {
       pendingAudioProfile = null
@@ -822,7 +790,7 @@ Panel {
     var previousSinkName = defaultAudioSink && defaultAudioSink.name
       ? String(defaultAudioSink.name) : ""
     if (sink.id !== undefined && sink.name) {
-      if (audioControlDefaultBridgeReady) {
+      if (audioControlRoutesDefaults) {
         audioControlService.request("default.compat", {
           direction: "output", id: Number(sink.id),
           name: String(sink.name), previous: previousSinkName
@@ -849,7 +817,7 @@ Panel {
     var previousSourceName = defaultAudioSource && defaultAudioSource.name
       ? String(defaultAudioSource.name) : ""
     if (source.id !== undefined && source.name) {
-      if (audioControlDefaultBridgeReady) {
+      if (audioControlRoutesDefaults) {
         audioControlService.request("default.compat", {
           direction: "input", id: Number(source.id),
           name: String(source.name), previous: previousSourceName
@@ -884,28 +852,24 @@ Panel {
     // asynchronously refreshed profile inventory. This keeps a click during
     // card discovery from routing output but overlooking an available mic.
     var source = bluetoothAudioSource(device)
-    if (audioControlDefaultBridgeReady) {
-      if (!bluetoothService
-          || typeof bluetoothService.selectDeviceAudio !== "function") {
-        audioProfileSetError = "Bluetooth service is unavailable"
-        return
-      }
-      var output = {
-        id: Number(sink.id), name: String(sink.name),
-        previous: defaultAudioSink && defaultAudioSink.name
-          ? String(defaultAudioSink.name) : ""
-      }
-      var input = source ? {
-        id: Number(source.id), name: String(source.name),
-        previous: defaultAudioSource && defaultAudioSource.name
-          ? String(defaultAudioSource.name) : ""
-      } : null
-      audioProfileSetError = ""
-      bluetoothService.selectDeviceAudio(device.address, output, input)
+    if (!audioControlRoutesDefaults) {
+      setDefaultAudioSink(sink)
+      if (source) setDefaultAudioSource(source)
       return
     }
-    setDefaultAudioSink(sink)
-    if (source) setDefaultAudioSource(source)
+
+    var output = {
+      direction: "output", id: Number(sink.id), name: String(sink.name),
+      previous: defaultAudioSink && defaultAudioSink.name
+        ? String(defaultAudioSink.name) : ""
+    }
+    var input = source ? {
+      direction: "input", id: Number(source.id), name: String(source.name),
+      previous: defaultAudioSource && defaultAudioSource.name
+        ? String(defaultAudioSource.name) : ""
+    } : null
+    audioProfileSetError = ""
+    audioControlService.selectDeviceAudio(device.address, output, input)
   }
 
   function deviceAt(section, index) {
@@ -1078,12 +1042,7 @@ Panel {
     if (!device || !device.connected) return
     pendingAudioProfile = {
       address: Model.normalizedAddress(operation.address),
-      profile: String(operation.profile), id: operation.id,
-      localConnectionEpoch: operation.localConnectionEpoch !== undefined
-        ? operation.localConnectionEpoch
-        : (typeof localPolicyEngine !== "undefined"
-          && typeof localPolicyEngine.connectionEpoch === "function"
-          ? localPolicyEngine.connectionEpoch(operation.address) : undefined)
+      profile: String(operation.profile), id: operation.id
     }
     unconfirmedAudioProfile = pendingAudioProfile
     audioProfileSetError = ""
@@ -1124,11 +1083,13 @@ Panel {
   }
 
   function deviceCommand(action, address, devicePath) {
-    return [pluginScript("bluetooth-device-action"), action, address, String(devicePath || "")]
+    return [pluginScript("bluetooth-fallback-operation"), pluginScript("bluetooth-device-action"),
+      action, address, String(devicePath || "")]
   }
 
   function devicePropertyCommand(propertyName, dbusPath, value) {
-    return [pluginScript("bluetooth-device-property"), propertyName, dbusPath,
+    return [pluginScript("bluetooth-fallback-operation"), pluginScript("bluetooth-device-property"),
+      propertyName, dbusPath,
       typeof value === "boolean" ? (value ? "true" : "false") : String(value)]
   }
 
@@ -1178,10 +1139,14 @@ Panel {
       // disconnect keeps groups and application pins for reconnection.
       if (bluetoothService && typeof bluetoothService.forgetAudioRoutes === "function")
         bluetoothService.forgetAudioRoutes(operation.address)
-      else if (audioControlService && audioControlService.ready
-          && Array.isArray(audioControlService.capabilities)
-          && audioControlService.capabilities.indexOf("devices.forget") !== -1)
-        audioControlService.request("devices.forget", { address: operation.address })
+      else if (!audioControlService.disabled)
+        audioControlService.request("devices.forget", { address: operation.address },
+          function(_result, failure) {
+            if (!root || root.destroying) return
+            root.fallbackAudioForgetError = failure && failure.code !== "disabled"
+              ? "Could not remove saved audio data for a forgotten Bluetooth device: "
+                + failure.message : ""
+          })
     }
     var cancelCleanupFailed = deviceActionCancelRequested && code === 131
     if (cancelCleanupFailed) {
@@ -1262,7 +1227,9 @@ Panel {
   }
 
   function restorePanelFocus() {
-    if (opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    if (opened) Qt.callLater(function() {
+      if (opened && !audioProfileMenuOpen) keyCatcher.forceActiveFocus()
+    })
   }
 
   function openDeviceDetails(device) {
@@ -1385,8 +1352,6 @@ Panel {
       errorMessage: String(errorMessage)
     }
     devicePropertyError = ""
-    devicePropertyProc.command = devicePropertyCommand(
-      propertyName, details.dbusPath, value)
     if (bluetoothService && bluetoothService.ready) {
       bluetoothService.request("device.property", {
         property: String(propertyName), path: String(details.dbusPath),
@@ -1397,6 +1362,7 @@ Panel {
       })
       return
     }
+    devicePropertyProc.command = devicePropertyCommand(propertyName, details.dbusPath, value)
     devicePropertyProc.operationId = operationId
     devicePropertyProc.prepare()
     devicePropertyProc.running = true
@@ -1463,7 +1429,7 @@ Panel {
     for (var i = 0; i < names.length; i++) {
       if (String(audioControlAliases[names[i]] || "") === target) continue
       Quickshell.execDetached([
-        audioControlScript("audio-app-rules"),
+        audioControlService.script,
         "set-alias",
         names[i],
         target
@@ -1618,61 +1584,16 @@ Panel {
     if (typeof device.cancelPair === "function") device.cancelPair()
     if (bluetoothService && bluetoothService.ready && !deviceActionProc.running)
       bluetoothService.request("device.cancel", { address: String(device.address) })
-    if (deviceActionProc.running) deviceActionProc.signal(15)
+    if (deviceActionProc.running) deviceActionProc.stdinEnabled = false
   }
 
-  // Bar widgets are mirrored per monitor. Only the first live mirror applies
-  // automatic routing, otherwise every monitor would race the same profile and
-  // default-device commands for a single connection.
+  // Only one monitor needs to publish the shared device aliases.
   function isAudioPolicyCoordinator() {
     if (!bar || typeof bar.moduleWidgets !== "function") return true
     var items = bar.moduleWidgets(moduleName) || []
     for (var i = 0; i < items.length; i++)
       if (items[i]) return items[i] === root
     return true
-  }
-
-  // Keep the coordinator's policy queue replicated across monitor widgets.
-  // Engine adoption is deliberately silent, preventing publication loops.
-  function publishAudioPolicyApplications(applications) {
-    if (bluetoothService && bluetoothService.ready) return
-    if (!isAudioPolicyCoordinator() || !bar
-        || typeof bar.moduleWidgets !== "function") return
-    var items = bar.moduleWidgets(moduleName) || []
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i]
-      if (item && item !== root
-          && typeof item.adoptAudioPolicyApplications === "function")
-        item.adoptAudioPolicyApplications(applications)
-    }
-  }
-
-  function adoptAudioPolicyApplications(applications) {
-    if (!bluetoothService || !bluetoothService.ready)
-      localPolicyEngine.adoptApplications(applications)
-  }
-
-  function audioPolicyApplicationsSnapshot() {
-    return policyEngine.pendingApplications
-  }
-
-  function adoptExistingAudioPolicyApplications() {
-    if (bluetoothService && bluetoothService.ready) return
-    if (!bar || typeof bar.moduleWidgets !== "function") return
-    var items = bar.moduleWidgets(moduleName) || []
-    var merged = {}
-    var current = policyEngine.pendingApplications || {}
-    for (var currentKey in current)
-      merged[currentKey] = cloneMap(current[currentKey])
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i]
-      if (!item || item === root
-          || typeof item.audioPolicyApplicationsSnapshot !== "function") continue
-      var applications = item.audioPolicyApplicationsSnapshot() || {}
-      for (var key in applications)
-        if (!merged[key]) merged[key] = cloneMap(applications[key])
-    }
-    if (Object.keys(merged).length > 0) localPolicyEngine.adoptApplications(merged)
   }
 
   function syncPendingActions() {
@@ -1885,6 +1806,7 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      audioControlService.refresh()
       // Adopt a discovery session that is already running — a popout handoff
       // from another monitor, or one leaked by an instance that could not
       // finish its own stop — so this close settles it either way.
@@ -1978,8 +1900,6 @@ Panel {
   onConnectedDevicesChanged: {
     reselectFocusedDevice()
     syncPendingActions()
-    if (!bluetoothService || !bluetoothService.ready)
-      localPolicyEngine.observeDevices(devices)
     var expectedProfile = pendingAudioProfile || unconfirmedAudioProfile
     if (expectedProfile) {
       var expectedDevice = deviceByAddress(expectedProfile.address)
@@ -2005,14 +1925,10 @@ Panel {
   onKnownDevicesChanged: {
     reselectFocusedDevice()
     syncPendingActions()
-    if (!bluetoothService || !bluetoothService.ready)
-      localPolicyEngine.observeDevices(devices)
   }
   onDiscoveredDevicesChanged: {
     reselectFocusedDevice()
     syncPendingActions()
-    if (!bluetoothService || !bluetoothService.ready)
-      localPolicyEngine.observeDevices(devices)
   }
   onVisibleSectionsChanged: clampCursor()
   onPipewireNodesChanged: {
@@ -2131,7 +2047,10 @@ Panel {
   // mirrors; only write StopDiscovery directly when this is the final item.
   Component.onDestruction: {
     destroying = true
-    if (bluetoothService) bluetoothService.unregisterPanel(root)
+    deviceActionProc.stdinEnabled = false
+    devicePropertyProc.stdinEnabled = false
+    manualProfileFallback.stdinEnabled = false
+    Plugin.BluetoothAudioPolicyRuntime.unregisterPanel(root)
     var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : []
     var propertyHandedOff = false
     for (var actionIndex = 0; actionIndex < items.length; actionIndex++) {
@@ -2168,19 +2087,14 @@ Panel {
   }
 
   Component.onCompleted: {
-    if (bluetoothService) bluetoothService.registerPanel(root)
+    Plugin.BluetoothAudioPolicyRuntime.registerPanel(root)
     if (bluetoothService)
       adoptManualProfileOperation(bluetoothService.manualProfileOperation)
-    refreshAudioControlInstalled()
-    localPolicyEngine.initializeDevices(devices)
+    audioControlService.refresh()
     // Preserve policies written by versions that stored them in the shared
     // audio document before a schema-normalizing companion writer can drop the
     // unknown field. The migration is locked and idempotent across monitors.
     audioPolicyMigrationProc.running = true
-    // A monitor can be added while another mirror owns an in-flight connect
-    // policy. Adopt its shadow before this item can become the first/coordinator
-    // widget, otherwise a change in module ordering could strand that queue.
-    Qt.callLater(function() { root.adoptExistingAudioPolicyApplications() })
   }
 
   Connections {
@@ -2188,11 +2102,6 @@ Panel {
     function onDeviceActionFinished(operation, result, failure) {
       root.finishServiceDeviceAction(operation, result, failure)
     }
-  }
-
-  Connections {
-    target: root.audioPluginRegistry
-    function onPluginsChanged() { root.refreshAudioControlInstalled() }
   }
 
   FileView {
@@ -2296,6 +2205,7 @@ Panel {
     property int resultCode: 0
 
     function prepare() {
+      stdinEnabled = true
       collecting = true
       stderrComplete = false
       exitComplete = false
@@ -2329,6 +2239,7 @@ Panel {
 
   Process {
     id: devicePropertyProc
+    stdinEnabled: true
     property int operationId: 0
     property bool collecting: false
     property bool stderrComplete: false
@@ -2368,31 +2279,30 @@ Panel {
     }
   }
 
-  Process {
-    id: audioControlCheckProc
-    command: ["test", "-f", root.audioControlManifestPath]
-    onExited: function(exitCode) {
-      if (root.audioPluginRegistry && root.audioPluginRegistry.installedPlugins
-          && typeof root.audioPluginRegistry.isEnabled === "function")
-        root.refreshAudioControlInstalled()
-      else
-        root.audioControlInstalled = exitCode === 0
-    }
-  }
-
-  Timer {
-    interval: 10000
-    running: root.opened
-    repeat: true
-    triggeredOnStart: true
-    onTriggered: root.refreshAudioControlInstalled()
-  }
-
   Timer {
     id: audioControlAliasSyncTimer
     interval: 150
     repeat: false
     onTriggered: root.reconcileAudioControlAliases()
+  }
+
+  ManualProfileFallback {
+    id: manualProfileFallback
+    property var operation: null
+    onCompleted: function(operationId, result, failure) {
+      if (!operation || operation.id !== operationId) return
+      var completed = Object.assign({}, operation, result || failure)
+      operation = null
+      if (completed.outcome === "applied" || completed.outcome === "persistence_failed")
+        root.policyEngine.noteManualProfileSelection(completed.address, completed.connectionEpoch)
+      if (completed.outcome === "persistence_failed")
+        root.fallbackManualProfileError = "Audio mode is active, but its preference could not be saved"
+      else if (completed.outcome === "unknown")
+        root.fallbackManualProfileError = "Bluetooth audio mode may have changed: " + completed.message
+      else if (failure)
+        root.fallbackManualProfileError = failure.message
+      root.finishAudioProfileOperation(completed)
+    }
   }
 
   Process {
@@ -2437,55 +2347,6 @@ Panel {
       resultCode = exitCode
       exitComplete = true
       finishCollection()
-    }
-  }
-
-  BluetoothAudioPolicyEngine {
-    id: localPolicyEngine
-    controller: root
-    automaticRetries: !root.bluetoothService || !root.bluetoothService.ready
-    preferencesReady: root.audioPreferencesReady
-    onRefreshRequested: audioProfileRefreshTimer.restart()
-    onApplicationsPublished: function(applications) {
-      root.publishAudioPolicyApplications(applications)
-    }
-    onProfileSwitchRequested: function(key, address, profile, operationId) {
-      if (root.bluetoothService && root.bluetoothService.ready) {
-        root.bluetoothService.request("profile.set", {
-          address: address, profile: profile
-        }, function(result, failure) {
-          if (!root || root.destroying === true) return
-          var code = failure ? 1
-            : result && result.outcome === "persistence_failed" ? 2 : 0
-          if (code === 2 && root.audioPreferencesError === "")
-            root.audioPreferenceWriteError = "Audio mode is active, but its preference could not be saved"
-          localPolicyEngine.finishProfileSwitch(key, code, operationId)
-        })
-        return
-      }
-      policyProfileSwitchProc.key = key
-      policyProfileSwitchProc.operationId = operationId
-      policyProfileSwitchProc.command = [
-        root.pluginScript("bluetooth-audio-profile-set"),
-        address,
-        profile
-      ]
-      policyProfileSwitchProc.running = true
-    }
-  }
-
-  Process {
-    id: policyProfileSwitchProc
-    property string key: ""
-    property int operationId: 0
-    onExited: function(exitCode) {
-      var finishedKey = key
-      var finishedId = operationId
-      key = ""
-      operationId = 0
-      if (exitCode === 2 && root.audioPreferencesError === "")
-        root.audioPreferenceWriteError = "Audio mode is active, but its preference could not be saved"
-      localPolicyEngine.finishProfileSwitch(finishedKey, exitCode, finishedId)
     }
   }
 

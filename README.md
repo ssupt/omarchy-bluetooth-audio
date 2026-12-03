@@ -48,7 +48,9 @@ call. A device without a microphone mode provides output only.
   microphone, that becomes the default input too.
 - Click the arrow on a connected audio device to choose a supported mode. The
   menu describes the trade-off, such as **High fidelity · AAC** or
-  **Headset + microphone · mSBC**. The selected mode is remembered per device.
+  **Headset + microphone · mSBC**. If the device offers more than eight modes,
+  type a codec or mode name to filter the list. The selected mode is remembered
+  per device.
 - Open the gear on a device row, or right-click it, for device details. Under
   **Audio on connect**, choose **Manual** (the default), **Output**, or
   **Output + Microphone** for future connections.
@@ -75,9 +77,9 @@ current bar position. Disabling or removing it restores the built-in widget.
 omarchy plugin remove ssupt.bluetooth-audio
 ```
 
-Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, and `flock`, which
-are part of a standard Omarchy installation. A prebuilt x86_64 Linux command
-service ships with the plugin.
+Requires `bluetoothctl`, `busctl`, `pactl`, `jq`, `timeout`, `flock`,
+`setsid`, and `python3`, which are part of a standard Omarchy installation. A prebuilt x86_64
+Linux command service ships with the plugin.
 
 ## Service architecture
 
@@ -87,9 +89,10 @@ action can finish after its panel closes; the service retains its outcome and
 shows confirmed success or a useful failure when a panel returns. Audio mode
 changes protect the old volume and mute state while the device switches modes.
 
-With Advanced Audio Control installed, default-device changes wait for that
-service's confirmed result and the live audio state. The panel can still use
-its local helpers when the Bluetooth service is unavailable.
+With Advanced Audio Control enabled, the Bluetooth plugin uses its local
+service socket for confirmed default-device changes and saved-route cleanup.
+Omarchy's shell reports whether the companion is enabled. The Bluetooth panel
+can change audio modes with its supervised helper while its own service is unavailable.
 
 ## Saved preferences
 

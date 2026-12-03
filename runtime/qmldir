@@ -1,0 +1,2 @@
+singleton BluetoothAudioPolicyRuntime 1.0 ../BluetoothAudioPolicyRuntime.qml
+singleton CompanionAudioBridge 1.0 ../CompanionAudioBridge.qml

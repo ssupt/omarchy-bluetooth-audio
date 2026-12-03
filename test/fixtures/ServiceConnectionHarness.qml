@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import "runtime" as Runtime
 
 ShellRoot {
   id: harness
@@ -35,7 +36,7 @@ ShellRoot {
     id: service
     onReadyChanged: {
       if (ready && harness.stage === "") {
-        registerPanel(firstPanel)
+        Runtime.BluetoothAudioPolicyRuntime.registerPanel(firstPanel)
         harness.begin()
       }
     }
@@ -87,9 +88,9 @@ ShellRoot {
       if (harness.stage === "replace") {
         if (!harness.check(harness.choose("connect", harness.skipped)
             && harness.choose("connect", harness.latest), "Replacement click was rejected")) return
-        service.registerPanel(replacementPanel)
-        service.unregisterPanel(firstPanel)
-        if (!harness.check(service.controller === replacementPanel,
+        Runtime.BluetoothAudioPolicyRuntime.registerPanel(replacementPanel)
+        Runtime.BluetoothAudioPolicyRuntime.unregisterPanel(firstPanel)
+        if (!harness.check(Runtime.BluetoothAudioPolicyRuntime.controller === replacementPanel,
             "Panel handoff lost the pending choice")) return
       } else if (harness.stage === "pair") {
         if (!harness.check(harness.choose("pair", harness.first)

@@ -1,17 +1,13 @@
 import QtQuick
 import "Model.js" as Model
 
-// Connection-edge tracker and connect-time routing state machine. Keeping it
-// outside Panel makes the background behavior independent from whether the
-// popout UI is open and prevents UI cursor state from leaking into policy
-// retries.
+// Tracks connection edges and applies each device's connect-time routing policy.
 Item {
   id: engine
 
   required property var controller
   property bool preferencesReady: false
   property bool automaticRetries: true
-  property bool sharedOwner: false
 
   property bool connectionBaselineReady: false
   property var connectionStates: ({})
@@ -26,6 +22,8 @@ Item {
   readonly property int stableTicksBeforeSwitch: 8
   readonly property int switchConfirmationTicks: 12
   readonly property int maximumSwitchAttempts: 3
+  readonly property int defaultRequestTimeoutMs: 65000
+  readonly property int defaultServiceRetryMs: 6000
   readonly property bool hasPending: Object.keys(pendingApplications).length > 0
   property bool profileSwitchBusy: false
   readonly property string defaultError: {
@@ -35,6 +33,7 @@ Item {
     return ""
   }
   property int profileSwitchSequence: 0
+  property int defaultRequestSequence: 0
   property int activeProfileSwitchId: 0
   property int activeProfileSwitchEpoch: 0
   property string activeProfileSwitchKey: ""
@@ -42,10 +41,6 @@ Item {
 
   signal refreshRequested()
   signal profileSwitchRequested(string key, string address, string profile, int operationId)
-  // The coordinator publishes its authoritative work queue to the mirrored
-  // panel instances. Those shadows make an in-flight policy recoverable if a
-  // monitor (and therefore the current coordinator item) disappears.
-  signal applicationsPublished(var applications)
 
   function clone(value) {
     return Model.cloneMap(value)
@@ -90,10 +85,7 @@ Item {
       if (states[pendingKey] === true) pending[pendingKey] = pendingApplications[pendingKey]
       else pendingChanged = true
     }
-    if (pendingChanged) {
-      pendingApplications = pending
-      applicationsPublished(pending)
-    }
+    if (pendingChanged) pendingApplications = pending
 
     var deferred = {}
     var deferredChanged = false
@@ -124,7 +116,6 @@ Item {
       var pending = clone(pendingApplications)
       delete pending[key]
       pendingApplications = pending
-      applicationsPublished(pending)
     }
     if (deferredConnections[key]) {
       var deferred = clone(deferredConnections)
@@ -157,7 +148,6 @@ Item {
         stableTicks: 0
       })
       pendingApplications = pending
-      applicationsPublished(pending)
     }
   }
 
@@ -232,24 +222,7 @@ Item {
       connectionEpoch: Number(connectionEpochs[key] || 0)
     }
     pendingApplications = queued
-    applicationsPublished(queued)
     refreshRequested()
-  }
-
-  function adoptApplications(applications) {
-    var adopted = {}
-    var epochs = clone(connectionEpochs)
-    var epochsChanged = false
-    for (var key in applications || {}) {
-      adopted[key] = clone(applications[key])
-      var adoptedEpoch = Number(adopted[key] && adopted[key].connectionEpoch || 0)
-      if (adoptedEpoch > Number(epochs[key] || 0)) {
-        epochs[key] = adoptedEpoch
-        epochsChanged = true
-      }
-    }
-    if (epochsChanged) connectionEpochs = epochs
-    pendingApplications = adopted
   }
 
   function flushDeferredConnections() {
@@ -291,7 +264,10 @@ Item {
       if (entry.defaultRequested !== direction || entry.defaultSignature !== signature) {
         entry = withPatch(entry, { defaultRequested: "", defaultResult: "",
           defaultSignature: "", defaultWaitTicks: 0 })
-      } else if (defaultMatches(direction, node)) {
+      // The audio service confirms the live change before replying. Its
+      // response still counts if the user picks another device in the meantime.
+      } else if (entry.defaultResult === "applied"
+          || entry.defaultResult === "persistence_failed" || defaultMatches(direction, node)) {
         var confirmedPatch = { defaultRequested: "", defaultResult: "",
           defaultSignature: "", defaultWaitTicks: 0 }
         confirmedPatch[attemptField] = 0
@@ -310,6 +286,8 @@ Item {
       matchedPatch[attemptField] = 0
       return { entry: withPatch(entry, matchedPatch), confirmed: true, terminal: false }
     }
+    if (Number(entry.defaultRetryAt || 0) > Date.now())
+      return { entry: entry, confirmed: false, terminal: false }
     var usedAttempts = Number(entry[attemptField] || 0)
     if (usedAttempts >= maximumSwitchAttempts) {
       return {
@@ -317,31 +295,32 @@ Item {
         error: "Could not confirm the Bluetooth audio default"
       }
     }
-    var requestPatch = { defaultRequested: direction,
-      defaultSignature: signature, defaultResult: "", defaultWaitTicks: 0 }
+    var requestPatch = { defaultRequested: direction, defaultRequestId: ++defaultRequestSequence,
+      defaultSignature: signature, defaultResult: "", defaultWaitTicks: 0, defaultRetryAt: 0,
+      defaultDeadline: Date.now() + defaultRequestTimeoutMs }
     requestPatch[attemptField] = usedAttempts + 1
     entry = withPatch(entry, requestPatch)
     requests.push({
-      key: key, direction: direction, node: node, signature: signature,
-      connectionEpoch: Number(entry.connectionEpoch || 0)
+      key: key, direction: direction, node: node, id: entry.defaultRequestId
     })
     return { entry: entry, confirmed: false, terminal: false }
   }
 
-  function finishDefaultSwitch(key, direction, signature, result, failure, connectionEpoch) {
+  function finishDefaultSwitch(key, requestId, result, failure) {
     var entry = pendingApplications[key]
-    if (!entry || entry.defaultRequested !== direction
-        || entry.defaultSignature !== signature) return
-    if (connectionEpoch !== undefined
-        && Number(entry.connectionEpoch || 0) !== Number(connectionEpoch)) return
+    if (!entry || !entry.defaultRequested || entry.defaultResult
+        || entry.defaultRequestId !== requestId) return
     var pending = clone(pendingApplications)
     var terminal = false
     if (failure) {
       var code = String(failure.code || "")
+      var serviceUnavailable = ["not_ready", "enablement_unknown", "disabled"].indexOf(code) !== -1
       if (failure.outcome === "rejected"
-          && ["busy", "conflict", "unavailable", "stale_node", "stale_graph"].indexOf(code) !== -1) {
+          && (serviceUnavailable
+            || ["busy", "conflict", "unavailable", "stale_node", "stale_graph"].indexOf(code) !== -1)) {
         pending[key] = withPatch(entry, { defaultRequested: "", defaultResult: "",
-          defaultSignature: "", defaultWaitTicks: 0 })
+          defaultSignature: "", defaultWaitTicks: 0,
+          defaultRetryAt: serviceUnavailable ? Date.now() + defaultServiceRetryMs : 0 })
       } else {
         recordTerminalOutcome(key, entry,
           String(failure.message || "Bluetooth audio default outcome is unknown"))
@@ -355,26 +334,22 @@ Item {
       pending[key] = withPatch(entry, { defaultResult: outcome || "unconfirmed" })
     }
     pendingApplications = pending
-    applicationsPublished(pending)
     if (!terminal) refreshRequested()
   }
 
-  function requestProfileSwitch(key, state, duplex) {
-    if (!state || !state.address || !duplex || !duplex.value) return false
-    if (profileSwitchBusy || controller.audioProfileChangeBusy) return false
+  function prepareProfileSwitch(key, state, duplex, entry) {
+    if (!state.address || !duplex.value || profileSwitchBusy) return null
 
     var operationId = ++profileSwitchSequence
-    var currentEntry = pendingApplications[key]
     activeProfileSwitchId = operationId
-    activeProfileSwitchEpoch = currentEntry ? Number(currentEntry.connectionEpoch || 0) : 0
+    activeProfileSwitchEpoch = Number(entry.connectionEpoch || 0)
     activeProfileSwitchKey = String(key)
     activeProfileSwitchAddress = String(state.address)
     profileSwitchBusy = true
-    profileSwitchRequested(String(key), String(state.address), String(duplex.value), operationId)
-    return true
+    return { key: key, address: String(state.address), profile: String(duplex.value), id: operationId }
   }
 
-  function finishProfileSwitch(key, exitCode, operationId) {
+  function finishProfileSwitch(key, exitCode, operationId, outcome) {
     if (String(key) !== activeProfileSwitchKey) return
     if (operationId !== undefined && Number(operationId) !== activeProfileSwitchId) return
 
@@ -395,7 +370,7 @@ Item {
       if (entry && entry.switchRequested
           && Number(entry.connectionEpoch || 0) === finishedEpoch) {
         var pending = clone(pendingApplications)
-        if (Number(entry.switchAttempts || 0) >= maximumSwitchAttempts) {
+        if (outcome === "unknown" || Number(entry.switchAttempts || 0) >= maximumSwitchAttempts) {
           delete pending[key]
         } else {
           pending[key] = withPatch(entry, {
@@ -405,7 +380,6 @@ Item {
           })
         }
         pendingApplications = pending
-        applicationsPublished(pending)
       }
     }
     refreshRequested()
@@ -429,13 +403,17 @@ Item {
   }
 
   function applyPending() {
+    var now = Date.now()
+    for (var pendingKey in pendingApplications) {
+      var waiting = pendingApplications[pendingKey]
+      if (waiting.defaultRequested && !waiting.defaultResult && waiting.defaultDeadline <= now)
+        finishDefaultSwitch(pendingKey, waiting.defaultRequestId, null, {
+          outcome: "unknown", message: "Bluetooth audio default outcome is unknown"
+        })
+    }
+
     var keys = Object.keys(pendingApplications)
-    if (keys.length === 0 || !preferencesReady) return
-    // Every monitor retains a shadow queue, but only one is allowed to mutate
-    // global PipeWire state. The guard is evaluated on every tick so a
-    // surviving mirror takes over without a stale declarative binding.
-    if (!sharedOwner && typeof controller.isAudioPolicyCoordinator === "function"
-        && !controller.isAudioPolicyCoordinator()) return
+    if (keys.length === 0 || !preferencesReady || !controller) return
     // Manual mode changes and policy changes on sibling monitors recreate the
     // same global card endpoints. Do not route against their transient nodes.
     if (controller.audioProfileChangeBusy || controller.deviceActionBusy
@@ -443,11 +421,16 @@ Item {
 
     var next = {}
     var defaultRequests = []
+    var profileRequest = null
     for (var i = 0; i < keys.length; i++) {
       var key = keys[i]
       var entry = pendingApplications[key]
       var device = connectedDeviceByAddress(key)
       if (!device || !device.connected) continue
+      if (entry.defaultRequested && !entry.defaultResult) {
+        next[key] = entry
+        continue
+      }
 
       // Preferences can change while this queue is waiting for PipeWire to
       // expose a card or endpoint. Re-read the policy before every mutation so
@@ -481,15 +464,6 @@ Item {
         next[key] = entry
         continue
       }
-      if (entry.defaultUnknown) {
-        recordTerminalOutcome(key, entry, defaultErrors[key] || defaultError)
-        continue
-      }
-      if (entry.defaultRequested && !entry.defaultResult) {
-        next[key] = entry
-        continue
-      }
-
       var attempts = Number(entry.attempts || 0) + 1
       var expired = attempts >= maximumAttempts
       entry = withPatch(entry, { attempts: attempts })
@@ -598,7 +572,9 @@ Item {
 
       var switchAttempts = Number(entry.switchAttempts || 0)
       if (switchAttempts >= maximumSwitchAttempts || expired) continue
-      if (requestProfileSwitch(key, state, duplex)) {
+      var prepared = prepareProfileSwitch(key, state, duplex, entry)
+      if (prepared) {
+        profileRequest = prepared
         console.info("bluetooth-audio: connect policy switching "
           + key + " to " + duplex.value)
         next[key] = withPatch(entry, {
@@ -613,13 +589,14 @@ Item {
     }
 
     pendingApplications = next
-    applicationsPublished(next)
+    if (profileRequest)
+      profileSwitchRequested(profileRequest.key, profileRequest.address,
+        profileRequest.profile, profileRequest.id)
     for (var requestIndex = 0; requestIndex < defaultRequests.length; requestIndex++) {
       var request = defaultRequests[requestIndex]
       var callback = (function(item) {
         return function(result, failure) {
-          engine.finishDefaultSwitch(item.key, item.direction,
-            item.signature, result, failure, item.connectionEpoch)
+          engine.finishDefaultSwitch(item.key, item.id, result, failure)
         }
       })(request)
       var accepted = request.direction === "output"

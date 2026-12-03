@@ -12,8 +12,23 @@ policy_file=${OMARCHY_BLUETOOTH_AUDIO_POLICIES_FILE:-${XDG_CONFIG_HOME:-${HOME:?
 action=${1:-show}
 maximum_store_bytes=1048576
 
-if [[ $policy_file == "$preferences_file" ]] \
-    || [[ -e $policy_file && -e $preferences_file && $policy_file -ef $preferences_file ]]; then
+# Pin the parent for the lock, snapshot and rename. A dotfiles manager can
+# retarget a directory symlink while the script waits for a lock.
+resolve_store_parent() {
+  local directory filename
+  directory=$(dirname -- "$1") || return 1
+  directory=$(realpath -m -- "$directory") || return 1
+  filename=$(basename -- "$1") || return 1
+  printf '%s/%s\n' "${directory%/}" "$filename"
+}
+
+preferences_file=$(resolve_store_parent "$preferences_file")
+policy_file=$(resolve_store_parent "$policy_file")
+# Resolve final symlinks only for alias detection. Writes still replace the
+# directory entry supplied by the caller.
+preferences_target=$(realpath -m -- "$preferences_file")
+policy_target=$(realpath -m -- "$policy_file")
+if [[ $policy_target == "$preferences_target" || $policy_file -ef $preferences_file ]]; then
   echo "Bluetooth audio policies must use a separate preferences file" >&2
   exit 1
 fi
@@ -21,14 +36,6 @@ fi
 usage() {
   echo "Usage: audio-preferences [show | set-default <output|input> <node-name> | set-profile <bluetooth-address> <profile> | set-policy <bluetooth-address> <manual|output|output-mic> | migrate-policies]" >&2
   exit 1
-}
-
-default_policy_overrides() {
-  printf '%s\n' '{"version":1,"bluetoothAudioPolicies":{}}'
-}
-
-default_preferences() {
-  printf '%s\n' '{"version":1,"defaults":{"output":"","input":""},"bluetoothProfiles":{},"bluetoothAudioPolicies":{}}'
 }
 
 normalize_address() {
@@ -54,148 +61,129 @@ validate_identifier() {
   '
 }
 
-read_preferences() {
-  if [[ -e $preferences_file && ! -r $preferences_file ]]; then
-    echo "Could not read audio preferences" >&2
-    return 1
-  elif [[ ! -s $preferences_file ]]; then
-    default_preferences
-  elif (( $(stat -c %s -- "$preferences_file" 2>/dev/null \
-      || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
-    echo "Audio preferences are too large; refusing to overwrite them" >&2
-    return 1
-  elif jq -e 'type == "object" and ((has("version") | not) or .version == 1)' \
-      "$preferences_file" >/dev/null 2>&1; then
-    jq -c '
-      def identifier($maximum):
-        if type == "string" and length > 0 and length <= $maximum
-            and (test("[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]") | not)
-          then . else "" end;
-      def normalize_bluetooth_keys:
-        with_entries(
-          .key |= ascii_downcase
-          | select(.key | test("^([0-9a-f]{12}|[0-9a-f]{2}([:_-][0-9a-f]{2}){5})$"))
-          | .key |= gsub("[:_-]"; "")
-        );
+# jq accepts some invalid JSON syntax. Validate the original bytes and pass
+# the same snapshot on so a rejected document never reaches the writer.
+read_json_document() {
+  python3 - "$1" "$maximum_store_bytes" <<'PYTHON'
+import json
+import os
+import stat
+import sys
 
-      .version = 1
-      | .defaults = (if (.defaults | type) == "object" then .defaults else {} end)
-      | .defaults.output = (.defaults.output | identifier(160))
-      | .defaults.input = (.defaults.input | identifier(160))
-      | .bluetoothProfiles = (
-          (if (.bluetoothProfiles | type) == "object" then .bluetoothProfiles else {} end)
-          | normalize_bluetooth_keys
-          | with_entries(.value |= identifier(160) | select(.value != ""))
-        )
-      | .bluetoothAudioPolicies = (
-          (if (.bluetoothAudioPolicies | type) == "object" then .bluetoothAudioPolicies else {} end)
-          | normalize_bluetooth_keys
-          | with_entries(select(.value == "output" or .value == "output-mic"))
-        )
-    ' "$preferences_file"
-  else
-    echo "Audio preferences are invalid or use an unsupported version; refusing to overwrite them" >&2
-    return 1
-  fi
+
+def read_snapshot(path, limit):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return b""
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("store is not a regular file")
+        return stream.read(limit + 1)
+
+
+def reject_constant(token):
+    raise ValueError(f"invalid JSON number {token}")
+
+
+path, size = sys.argv[1:]
+limit = int(size)
+try:
+    snapshot = read_snapshot(path, limit) or b"{}"
+    if len(snapshot) > limit:
+        raise ValueError(f"document exceeds {limit} bytes")
+    json.loads(snapshot.decode("utf-8"), parse_constant=reject_constant,
+               parse_int=str, parse_float=str)
+except (OSError, ValueError, RecursionError) as error:
+    sys.exit(f"Could not read {path}: {error}")
+sys.stdout.buffer.write(snapshot)
+PYTHON
+}
+
+read_store() {
+  local file=$1 projection=$2
+  read_json_document "$file" | jq -ec '
+    def identifier($maximum):
+      if type == "string" and length > 0 and length <= $maximum
+          and (test("[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]") | not)
+        then . else "" end;
+    def normalize_bluetooth_keys:
+      with_entries(
+        .key |= ascii_downcase
+        | select(.key | test("^([0-9a-f]{12}|[0-9a-f]{2}([:_-][0-9a-f]{2}){5})$"))
+        | .key |= gsub("[:_-]"; "")
+      );
+    if type == "object" and ((has("version") | not) or .version == 1) then .
+    else error("Invalid preferences or unsupported version")
+    end | '"$projection"
+}
+
+read_preferences() {
+  read_store "$preferences_file" '
+    .version = 1
+    | .defaults = (if (.defaults | type) == "object" then .defaults else {} end)
+    | .defaults.output = (.defaults.output | identifier(160))
+    | .defaults.input = (.defaults.input | identifier(160))
+    | .bluetoothProfiles = (
+        (if (.bluetoothProfiles | type) == "object" then .bluetoothProfiles else {} end)
+        | normalize_bluetooth_keys
+        | with_entries(.value |= identifier(160) | select(.value != ""))
+      )
+    | .bluetoothAudioPolicies = (
+        (if (.bluetoothAudioPolicies | type) == "object" then .bluetoothAudioPolicies else {} end)
+        | normalize_bluetooth_keys
+        | with_entries(select(.value == "output" or .value == "output-mic"))
+      )
+  '
 }
 
 read_policy_overrides() {
-  if [[ -e $policy_file && ! -r $policy_file ]]; then
-    echo "Could not read Bluetooth audio policies" >&2
-    return 1
-  elif [[ ! -s $policy_file ]]; then
-    default_policy_overrides
-  elif (( $(stat -c %s -- "$policy_file" 2>/dev/null \
-      || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
-    echo "Bluetooth audio policies are too large; refusing to overwrite them" >&2
-    return 1
-  elif jq -e 'type == "object" and ((has("version") | not) or .version == 1)' \
-      "$policy_file" >/dev/null 2>&1; then
-    jq -c '
-      def normalize_bluetooth_keys:
-        with_entries(
-          .key |= ascii_downcase
-          | select(.key | test("^([0-9a-f]{12}|[0-9a-f]{2}([:_-][0-9a-f]{2}){5})$"))
-          | .key |= gsub("[:_-]"; "")
-        );
+  read_store "$policy_file" '
+    {
+      version: 1,
+      bluetoothAudioPolicies: (
+        (if (.bluetoothAudioPolicies | type) == "object" then .bluetoothAudioPolicies else {} end)
+        | normalize_bluetooth_keys
+        | with_entries(select(.value == "manual" or .value == "output" or .value == "output-mic"))
+      )
+    }
+  '
+}
 
-      {
-        version: 1,
-        bluetoothAudioPolicies: (
-          (if (.bluetoothAudioPolicies | type) == "object"
-            then .bluetoothAudioPolicies else {} end)
-          | normalize_bluetooth_keys
-          | with_entries(select(.value == "manual"
-              or .value == "output" or .value == "output-mic"))
-        )
-      }
-    ' "$policy_file"
-  else
-    echo "Bluetooth audio policies are invalid or use an unsupported version; refusing to overwrite them" >&2
+check_size() {
+  local bytes
+  bytes=$(stat -Lc %s -- "$1") || return 1
+  if (( bytes > maximum_store_bytes )); then
+    echo "Preferences exceed the $maximum_store_bytes byte limit" >&2
     return 1
   fi
 }
 
-write_preferences() {
-  local filter=$1
-  shift
-
-  local preferences_dir lock_file temporary_file
-  preferences_dir=$(dirname -- "$preferences_file")
-  mkdir -p -- "$preferences_dir"
-  lock_file="${preferences_file}.lock"
-  exec 9>"$lock_file"
+write_store() (
+  local file=$1 reader=$2 filter=$3
+  shift 3
+  local directory temporary_file
+  directory=$(dirname -- "$file")
+  mkdir -p -- "$directory"
+  exec 9>"${file}.lock"
   flock -w 5 9 || {
-    echo "Timed out waiting to update audio preferences" >&2
+    echo "Timed out waiting to update $file" >&2
     return 1
   }
 
-  temporary_file=$(mktemp "$preferences_dir/.audio-preferences.XXXXXX")
+  temporary_file=$(mktemp "$directory/.audio-preferences.XXXXXX")
   trap 'rm -f -- "$temporary_file"' EXIT
-  if ! read_preferences | jq "$@" "$filter" >"$temporary_file"; then
-    rm -f -- "$temporary_file"
-    trap - EXIT
-    return 1
-  fi
-  chmod 600 "$temporary_file"
-  mv -f -- "$temporary_file" "$preferences_file"
-  trap - EXIT
-}
-
-write_policy_overrides() {
-  local filter=$1
-  shift
-
-  local policy_dir lock_file temporary_file
-  policy_dir=$(dirname -- "$policy_file")
-  mkdir -p -- "$policy_dir"
-  lock_file="${policy_file}.lock"
-  exec 8>"$lock_file"
-  flock -w 5 8 || {
-    echo "Timed out waiting to update Bluetooth audio policies" >&2
-    return 1
-  }
-
-  temporary_file=$(mktemp "$policy_dir/.bluetooth-audio-policies.XXXXXX")
-  trap 'rm -f -- "$temporary_file"' EXIT
-  if ! read_policy_overrides | jq "$@" "$filter" >"$temporary_file"; then
-    rm -f -- "$temporary_file"
-    trap - EXIT
-    return 1
-  fi
-  chmod 600 "$temporary_file"
-  mv -f -- "$temporary_file" "$policy_file"
-  trap - EXIT
-}
+  "$reader" | jq -ec "$@" "$filter" >"$temporary_file" || return 1
+  check_size "$temporary_file" || return 1
+  mv -fT -- "$temporary_file" "$file"
+)
 
 case "$action" in
   show)
     (( $# == 0 || $# == 1 )) || usage
-    shared_preferences=$(read_preferences)
-    policy_overrides=$(read_policy_overrides)
-    jq -cn --argjson shared "$shared_preferences" \
-      --argjson overrides "$policy_overrides" '
-      $shared
+    { read_preferences && read_policy_overrides; } | jq -ecs '
+      select(length == 2)
+      | .[1] as $overrides | .[0]
       | .bluetoothAudioPolicies = reduce
           ($overrides.bluetoothAudioPolicies | to_entries[]) as $entry
           (.bluetoothAudioPolicies;
@@ -209,7 +197,7 @@ case "$action" in
     node_name=$(validate_identifier "$3" 160) || usage
     [[ $direction == output || $direction == input ]] || usage
     [[ -n $node_name ]] || usage
-    write_preferences \
+    write_store "$preferences_file" read_preferences \
       '.version = 1 | .defaults[$direction] = $node' \
       --arg direction "$direction" --arg node "$node_name"
     ;;
@@ -218,7 +206,7 @@ case "$action" in
     address=$(normalize_address "$2") || usage
     profile=$(validate_identifier "$3" 160) || usage
     [[ -n $profile ]] || usage
-    write_preferences \
+    write_store "$preferences_file" read_preferences \
       '.version = 1 | .bluetoothProfiles[$address] = $profile' \
       --arg address "$address" --arg profile "$profile"
     ;;
@@ -230,7 +218,7 @@ case "$action" in
       # Manual is an explicit tombstone in the sidecar. It must continue to
       # override a legacy automatic policy until migration or another writer
       # removes that old field from the shared preferences document.
-      write_policy_overrides \
+      write_store "$policy_file" read_policy_overrides \
         '.version = 1 | .bluetoothAudioPolicies[$address] = $policy' \
         --arg address "$address" --arg policy "$policy"
     else
@@ -251,13 +239,10 @@ case "$action" in
       exit 1
     }
     legacy_policies=$(read_preferences | jq -c '.bluetoothAudioPolicies')
-    if (( $(jq 'length' <<<"$legacy_policies") > 0 )); then
-      write_policy_overrides '
-        .version = 1
-        | .bluetoothAudioPolicies = reduce ($legacy | to_entries[]) as $entry
-            (.bluetoothAudioPolicies;
-              if has($entry.key) then . else .[$entry.key] = $entry.value end)
-      ' --argjson legacy "$legacy_policies"
+    if [[ $legacy_policies != '{}' ]]; then
+      write_store "$policy_file" read_policy_overrides '
+        .bluetoothAudioPolicies = ($legacy[0] + .bluetoothAudioPolicies)
+      ' --slurpfile legacy /dev/fd/6 6<<<"$legacy_policies"
     fi
     ;;
   *) usage ;;

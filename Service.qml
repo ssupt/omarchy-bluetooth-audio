@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Bluetooth
+import "runtime" as Plugin
 import "Model.js" as Model
 
 // One backend connection for all Bluetooth bar widgets. A widget may be
@@ -17,11 +18,8 @@ Item {
   property string buffer: ""
   property var pending: ({})
   property var expired: ({})
-  property var panels: []
-  property var controller: null
   property var pendingAudioForgets: []
   property var audioForgetInFlight: ({})
-  property int audioForgetGeneration: 0
   property var audioForgetAttempts: ({})
   property var audioForgetRetryAt: ({})
   property var audioForgetFailures: ({})
@@ -43,10 +41,8 @@ Item {
     }
     return null
   }
-  property var manualAudioSelection: null
-  property string manualAudioError: ""
-  property int manualAudioSequence: 0
-  readonly property bool manualAudioBusy: manualAudioSelection !== null
+  readonly property bool manualAudioBusy: !!audioControlService && audioControlService.manualAudioBusy === true
+  readonly property string manualAudioError: audioControlService ? audioControlService.manualAudioError || "" : ""
   property var manualProfileOperation: null
   property var manualProfileResult: null
   property int manualProfileSequence: 0
@@ -64,47 +60,22 @@ Item {
     return ""
   }
   signal deviceActionFinished(var operation, var result, var failure)
-  readonly property var audioControlService: shell ? shell.serviceFor("ssupt.audio-control") : null
+  property var audioControlService: Plugin.CompanionAudioBridge
   readonly property var devices: Bluetooth.devices ? Bluetooth.devices.values : []
-  property alias policyEngine: sharedPolicy
+  readonly property var policyEngine: Plugin.BluetoothAudioPolicyRuntime.engine
   readonly property string executable: decodeURIComponent(
     String(Qt.resolvedUrl("bin/omarchy-bluetooth-service")).replace(/^file:\/\//, ""))
 
-  onAudioControlServiceChanged: {
-    interruptManualAudio()
-    interruptAudioForgets()
-    flushAudioForgets()
-  }
   Connections {
     target: root.audioControlService
-    function onReadyChanged() {
-      if (!root.audioControlService.ready) root.interruptManualAudio()
-      if (!root.audioControlService.ready) root.interruptAudioForgets()
-      root.flushAudioForgets()
+    function onReadyChanged() { root.flushAudioForgets() }
+    function onCapabilitiesChanged() { root.flushAudioForgets() }
+    function onDisabledChanged() {
+      if (root.audioControlService.disabled)
+        root.pendingAudioForgets = root.pendingAudioForgets.filter(function(address) {
+          return !!root.audioForgetInFlight[address] || !!root.audioForgetFailures[address]
+        })
     }
-  }
-
-  function interruptAudioForgets() {
-    var failures = Object.assign({}, audioForgetFailures)
-    for (var address in audioForgetInFlight)
-      failures[address] = {
-        outcome: "unknown", message: "Audio service disconnected before cleanup was confirmed"
-      }
-    audioForgetFailures = failures
-    audioForgetGeneration++
-    audioForgetInFlight = ({})
-    audioForgetRetryTimer.stop()
-  }
-
-  function interruptManualAudio() {
-    var operation = manualAudioSelection
-    if (!operation) return
-    manualAudioSelection = null
-    manualAudioError = operation.stage === "input"
-      ? "Bluetooth output changed, but the microphone result could not be confirmed"
-      : "Bluetooth output result could not be confirmed"
-    if (operation.unsaved.length > 0)
-      manualAudioError += "; output preference could not be saved"
   }
 
   function pluginScript(name) {
@@ -113,15 +84,11 @@ Item {
   }
 
   function setManualAudioProfile(address, profile) {
-    if (manualProfileBusy || sharedPolicy.profileSwitchBusy || !address || !profile)
+    if (destroying || manualProfileBusy || policyEngine.profileSwitchBusy || !address || !profile)
       return false
-    var localEpoch = !ready && controller && controller.policyEngine
-      && typeof controller.policyEngine.connectionEpoch === "function"
-      ? controller.policyEngine.connectionEpoch(address) : undefined
     var operation = {
       id: ++manualProfileSequence, address: String(address), profile: String(profile),
-      connectionEpoch: sharedPolicy.connectionEpoch(address),
-      localConnectionEpoch: localEpoch
+      connectionEpoch: policyEngine.connectionEpoch(address)
     }
     manualProfileResult = null
     manualProfileOperation = operation
@@ -130,12 +97,7 @@ Item {
         function(result, failure) {
           root.finishManualAudioProfile(operation.id, result, failure)
         })
-    } else {
-      manualProfileSetProc.command = [pluginScript("bluetooth-audio-profile-set"),
-        operation.address, operation.profile]
-      manualProfileSetProc.prepare(operation.id)
-      manualProfileSetProc.running = true
-    }
+    } else manualProfileSetProc.start(operation)
     return true
   }
 
@@ -149,88 +111,22 @@ Item {
       outcome = "unknown"
     var message = String(failure && failure.message || result && result.message || "")
     if (outcome === "applied" || outcome === "persistence_failed")
-      sharedPolicy.noteManualProfileSelection(operation.address, operation.connectionEpoch)
+      policyEngine.noteManualProfileSelection(operation.address, operation.connectionEpoch)
     manualProfileOperation = null
     manualProfileResult = {
       id: operation.id, address: operation.address, profile: operation.profile,
       connectionEpoch: operation.connectionEpoch,
-      localConnectionEpoch: operation.localConnectionEpoch,
       outcome: outcome, message: message
     }
   }
 
   function selectDeviceAudio(address, output, input) {
-    if (manualAudioBusy) return false
-    var audio = audioControlService
-    if (!audio || !audio.ready || !Array.isArray(audio.capabilities)
-        || audio.capabilities.indexOf("default.compat") === -1) {
-      manualAudioError = "Audio service is unavailable"
-      return false
-    }
-    if (!output || !output.name || !Number.isInteger(output.id)) {
-      manualAudioError = "Bluetooth output is unavailable"
-      return false
-    }
-    if (input && (!input.name || !Number.isInteger(input.id))) {
-      manualAudioError = "Bluetooth microphone is unavailable"
-      return false
-    }
-    var operation = {
-      id: ++manualAudioSequence, address: String(address), stage: "output",
-      output: output, input: input, unsaved: []
-    }
-    manualAudioError = ""
-    manualAudioSelection = operation
-    sendManualAudioDefault(operation, "output")
-    return true
-  }
-
-  function sendManualAudioDefault(operation, direction) {
-    var target = direction === "output" ? operation.output : operation.input
-    audioControlService.request("default.compat", {
-      direction: direction, id: target.id, name: target.name,
-      previous: target.previous
-    }, function(result, failure) {
-      root.finishManualAudioDefault(operation.id, direction, result, failure)
-    })
-  }
-
-  function finishManualAudioDefault(id, direction, result, failure) {
-    var operation = manualAudioSelection
-    if (!operation || operation.id !== id || operation.stage !== direction) return
-    var outcome = String(result && result.outcome || "")
-    if (failure || (outcome !== "applied" && outcome !== "persistence_failed")) {
-      var detail = String(failure && failure.message || "Audio service did not confirm the change")
-      var uncertain = failure && failure.outcome === "unknown"
-      if (direction === "output") {
-        manualAudioError = (uncertain ? "Bluetooth output may have changed: "
-          : "Could not select Bluetooth output: ") + detail
-      } else {
-        manualAudioError = "Bluetooth output changed, but the microphone "
-          + (uncertain ? "result is unknown: " : "could not be selected: ") + detail
-        if (operation.unsaved.length > 0)
-          manualAudioError += "; output preference could not be saved"
-      }
-      manualAudioSelection = null
-      return
-    }
-    var unsaved = operation.unsaved.slice()
-    if (outcome === "persistence_failed") unsaved.push(direction)
-    if (direction === "output" && operation.input) {
-      var next = Object.assign({}, operation, { stage: "input", unsaved: unsaved })
-      manualAudioSelection = next
-      sendManualAudioDefault(next, "input")
-      return
-    }
-    manualAudioSelection = null
-    if (unsaved.length > 0)
-      manualAudioError = "Bluetooth audio is active, but the " + unsaved.join(" and ")
-        + " preference could not be saved"
+    return audioControlService.selectDeviceAudio(address, output, input)
   }
 
   function forgetAudioRoutes(address) {
     var key = String(address || "")
-    if (key === "") return
+    if (key === "" || !audioControlService || audioControlService.disabled) return
     if (pendingAudioForgets.indexOf(key) === -1)
       pendingAudioForgets = pendingAudioForgets.concat([key])
     else if (!audioForgetFailures[key]) return
@@ -294,8 +190,8 @@ Item {
         action: operation.action, address: operation.address, path: operation.path
       }, callback)
     }
-    fallbackDeviceAction.command = [pluginScript("bluetooth-device-action"),
-      operation.action, operation.address, operation.path]
+    fallbackDeviceAction.command = [pluginScript("bluetooth-fallback-operation"),
+      pluginScript("bluetooth-device-action"), operation.action, operation.address, operation.path]
     fallbackDeviceAction.prepare(callback)
     fallbackDeviceAction.running = true
     return ""
@@ -412,7 +308,7 @@ Item {
     var next = Object.assign({}, deviceActions)
     next[key] = Object.assign({}, operation, { cancelled: true })
     deviceActions = next
-    if (fallbackDeviceAction.running) fallbackDeviceAction.signal(15)
+    if (fallbackDeviceAction.running) fallbackDeviceAction.stdinEnabled = false
     else request("device.cancel", { address: operation.address, requestId: operation.requestId })
     return true
   }
@@ -458,14 +354,13 @@ Item {
     var attempts = Object.assign({}, audioForgetAttempts)
     attempts[address] = (attempts[address] || 0) + 1
     audioForgetAttempts = attempts
-    var generation = audioForgetGeneration
     audio.request("devices.forget", { address: address }, function(_result, failure) {
-      if (root.audioForgetGeneration !== generation || root.audioControlService !== audio)
+      if (!root || root.destroying || root.audioControlService !== audio)
         return
       var next = Object.assign({}, root.audioForgetInFlight)
       delete next[address]
       root.audioForgetInFlight = next
-      if (failure) {
+      if (failure && failure.code !== "disabled") {
         if (failure.outcome === "rejected"
             && (failure.code === "busy" || failure.code === "not_ready")
             && root.audioForgetAttempts[address] < root.maximumAudioForgetAttempts) {
@@ -519,20 +414,6 @@ Item {
         code: "disconnected", message: message, outcome: "unknown"
       })
     }
-  }
-
-  function registerPanel(panel) {
-    if (!panel) return
-    var next = panels.slice()
-    if (next.indexOf(panel) === -1) next.push(panel)
-    panels = next
-    if (!controller) controller = panel
-  }
-
-  function unregisterPanel(panel) {
-    var next = panels.filter(function(item) { return item && item !== panel })
-    panels = next
-    if (controller === panel) controller = next.length > 0 ? next[0] : null
   }
 
   function request(method, params, callback) {
@@ -661,40 +542,28 @@ Item {
     if (changed) deviceActionResults = next
   }
 
-  function observeDeviceState() {
-    sharedPolicy.observeDevices(devices)
-    reconcileDeviceActionResults()
-  }
-
-  onDevicesChanged: observeDeviceState()
+  onDevicesChanged: reconcileDeviceActionResults()
   Instantiator {
     model: root.devices
     delegate: Connections {
       required property var modelData
       target: modelData
-      function onConnectedChanged() { root.observeDeviceState() }
+      function onConnectedChanged() { root.reconcileDeviceActionResults() }
       function onPairedChanged() { root.reconcileDeviceActionResults() }
       function onBondedChanged() { root.reconcileDeviceActionResults() }
       function onTrustedChanged() { root.reconcileDeviceActionResults() }
       function onBlockedChanged() { root.reconcileDeviceActionResults() }
     }
   }
-  Component.onCompleted: {
-    sharedPolicy.initializeDevices(devices)
-    launchTimer.start()
-  }
+  Component.onCompleted: launchTimer.start()
   Component.onDestruction: {
     destroying = true
     launchTimer.stop()
     reconnectTimer.stop()
-    if (fallbackDeviceAction.running) {
-      fallbackDeviceAction.signal(15)
-      fallbackDeviceAction.running = false
-    }
-    if (manualProfileSetProc.running) {
-      manualProfileSetProc.signal(15)
-      manualProfileSetProc.running = false
-    }
+    // The fallback supervisors use stdin EOF to cancel and reap their helpers,
+    // even after Quickshell destroys the Process objects.
+    fallbackDeviceAction.stdinEnabled = false
+    manualProfileSetProc.stdinEnabled = false
     backend.running = false
     failPending("Bluetooth service stopped")
   }
@@ -730,6 +599,7 @@ Item {
     property string resultMessage: ""
 
     function prepare(finished) {
+      stdinEnabled = true
       callback = finished
       collecting = true
       stderrComplete = false
@@ -766,72 +636,10 @@ Item {
       finishCollection()
     }
   }
-  Process {
+  ManualProfileFallback {
     id: manualProfileSetProc
-    property int operationId: 0
-    property bool collecting: false
-    property bool stderrComplete: false
-    property bool exitComplete: false
-    property int resultCode: 0
-    property string resultMessage: ""
-
-    function prepare(id) {
-      operationId = id
-      collecting = true
-      stderrComplete = false
-      exitComplete = false
-      resultCode = 0
-      resultMessage = ""
-    }
-
-    function finishCollection() {
-      if (!collecting || !stderrComplete || !exitComplete) return
-      collecting = false
-      if (resultCode === 0)
-        root.finishManualAudioProfile(operationId, { outcome: "applied" }, null)
-      else if (resultCode === 2)
-        root.finishManualAudioProfile(operationId,
-          { outcome: "persistence_failed", message: resultMessage }, null)
-      else
-        root.finishManualAudioProfile(operationId, null, {
-          outcome: "rejected", code: "helper_failed",
-          message: resultMessage || "Could not change the Bluetooth audio mode"
-        })
-    }
-
-    stderr: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        manualProfileSetProc.resultMessage = String(text || "").trim()
-        manualProfileSetProc.stderrComplete = true
-        manualProfileSetProc.finishCollection()
-      }
-    }
-    onExited: function(exitCode) {
-      resultCode = exitCode
-      exitComplete = true
-      finishCollection()
-    }
-  }
-  BluetoothAudioPolicyEngine {
-    id: sharedPolicy
-    controller: root.controller
-    preferencesReady: !!root.controller && root.controller.audioPreferencesReady
-    automaticRetries: !!root.controller && root.ready
-    sharedOwner: true
-    onRefreshRequested: {
-      if (root.controller) root.controller.refreshAudioProfiles()
-    }
-    onProfileSwitchRequested: function(key, address, profile, operationId) {
-      root.request("profile.set", { address: address, profile: profile },
-        function(result, failure) {
-          var code = failure ? 1
-            : result && result.outcome === "persistence_failed" ? 2 : 0
-          if (code === 2 && root.controller && root.controller.audioPreferencesError === "")
-            root.controller.audioPreferenceWriteError =
-              "Audio mode is active, but its preference could not be saved"
-          sharedPolicy.finishProfileSwitch(key, code, operationId)
-        })
+    onCompleted: function(operationId, result, failure) {
+      root.finishManualAudioProfile(operationId, result, failure)
     }
   }
   Timer {
